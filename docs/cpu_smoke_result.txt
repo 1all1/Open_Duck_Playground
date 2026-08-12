@@ -1,0 +1,47 @@
+===================================================================
+ Open Duck V1 training image
+ TASK_ID                = task-195f33d512c5
+ TASK                   = flat_terrain_backlash
+ NUM_TIMESTEPS          = 10000
+ NUM_EVALS              = 10
+ CPU_SMOKE_ONLY          = 1
+ OUTPUT_DIR             = /opt/training_output
+ JAX_COMPILATION_CACHE_DIR = /opt/training_output/jax_cache
+ REPORT_URL set?        = no
+===================================================================
+[entrypoint] CPU_SMOKE_ONLY=1 -> running CPU acceptance smoke test
+================================================================
+ Open Duck V1 — CPU acceptance smoke test (14 items)
+================================================================
+[PASS]  1. Python version is 3.11.x  -- 3.11.0rc1
+[PASS]  2. JAX imports  -- 0.6.2
+ERROR:2026-08-12 00:05:48,879:jax._src.xla_bridge:444: Jax plugin configuration error: Exception when calling jax_plugins.xla_cuda12.initialize()
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/dist-packages/jax/_src/xla_bridge.py", line 442, in discover_pjrt_plugins
+    plugin_module.initialize()
+  File "/usr/local/lib/python3.11/dist-packages/jax_plugins/xla_cuda12/__init__.py", line 324, in initialize
+    _check_cuda_versions(raise_on_first_error=True)
+  File "/usr/local/lib/python3.11/dist-packages/jax_plugins/xla_cuda12/__init__.py", line 281, in _check_cuda_versions
+    local_device_count = cuda_versions.cuda_device_count()
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: jaxlib/cuda/versions_helpers.cc:113: operation cuInit(0) failed: Unknown CUDA error 303; cuGetErrorName failed. This probably means that JAX was unable to load the CUDA libraries.
+[PASS]  3. jax.devices() includes CPU  -- TFRT_CPU_0
+[PASS]  4. MuJoCo imports  -- 3.11.0
+[PASS]  5. Brax imports  -- 0.14.2
+[PASS]  6. ONNX imports  -- 1.17.0
+[PASS]  7. ONNX Runtime + Sim2Sim modules import  -- onnxruntime 1.20.1
+[PASS]  8. mujoco-playground == 0.2.0  -- 0.2.0
+2026-08-12 00:05:51.482530: E external/local_xla/xla/stream_executor/cuda/cuda_fft.cc:477] Unable to register cuFFT factory: Attempting to register factory for plugin cuFFT when one has already been registered
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+E0000 00:00:1786493151.499889       1 cuda_dnn.cc:8310] Unable to register cuDNN factory: Attempting to register factory for plugin cuDNN when one has already been registered
+E0000 00:00:1786493151.505130       1 cuda_blas.cc:1418] Unable to register cuBLAS factory: Attempting to register factory for plugin cuBLAS when one has already been registered
+[PASS]  9. Open Duck training module imports  -- runner + joystick
+[PASS] 10. flat_terrain_backlash task exists  -- Joystick task + locomotion registry importable
+[PASS] 11. collision geoms_colliding patch present  -- geoms_colliding importable
+[PASS] 12. MJCF/XML loads  -- valid minimal MJCF compiled (no bundled model path found)
+[PASS] 13. output directory is writable  -- /opt/training_output
+[reporter] REPORT_URL not set (or requests missing): running standalone, status callbacks disabled.
+[PASS] 14. reporter safe w/o REPORT_URL + entrypoint --help  -- StatusReporter.starting() safe with no REPORT_URL
+----------------------------------------------------------------
+ RESULT: 14/14 checks passed
+================================================================

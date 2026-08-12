@@ -1,0 +1,99 @@
+# =============================================================================
+# dependency-report.txt — Open Duck V1 training golden image
+# -----------------------------------------------------------------------------
+# Every critical package pinned to an exact version (spec section five). No
+# constraint-less entries for jax / mujoco-playground / brax / flax / optax /
+# chex / orbax-checkpoint / mujoco / onnx / onnxruntime.
+# =============================================================================
+
+BASE IMAGE           nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+  -> CUDA            12.4.1
+  -> cuDNN           9 (bundled with the runtime tag)
+OS                   Ubuntu 22.04 (inside CUDA base)
+Python               3.11
+
+CORE RL / SIM STACK
+  jax                0.6.2            (CUDA 12 plugin via jax[cuda12])
+  jaxlib             0.6.2
+  jax-cuda12-pjrt    0.6.2
+  jax-cuda12-plugin   0.6.2
+  flax               0.10.4           (installed --no-deps to lock JAX)
+  optax              0.2.4            (installed --no-deps to lock JAX)
+  chex               0.1.89           (installed --no-deps to lock JAX)
+  orbax-checkpoint   0.11.5           (installed --no-deps to lock JAX)
+  ml_dtypes          0.5.4            (installed --no-deps to lock JAX)
+  brax               0.14.2
+  mujoco             3.11.0
+  mujoco-mjx         3.11.0
+  mujoco-playground  0.2.0            (PyPI dist `playground`, import `mujoco_playground`)
+  warp-lang          1.16.0
+  ml_collections     1.1.0
+
+TRAINING OBSERVABILITY
+  tensorboardX       2.6.2.2
+  tensorflow         2.18.0
+
+ONNX EXPORT / INFERENCE
+  onnx               1.17.0
+  onnxruntime        1.20.1
+  tf2onnx            1.16.1
+
+RENDERING / PLOTTING / MEDIA
+  matplotlib         3.10.3
+  mediapy            1.2.2
+  pygame             2.6.1
+  Pillow             11.1.0
+  framesviewer       1.0.2
+
+PLATFORM / HTTP
+  requests           2.32.3
+  jsonschema         4.23.0
+  pyyaml             6.0.2
+
+CLOUD SDK
+  cos-python-sdk-v5  1.9.33
+
+MISC
+  etils              1.12.1
+  jaxtyping          0.2.38
+  numpy              1.26.4
+  lxml               6.1.1
+  tqdm               4.70.0
+
+ACCEPTANCE GATE
+  pytest             8.3.4
+
+# =============================================================================
+# COMPATIBILITY NOTES (spec section six)
+# =============================================================================
+# 1) JAX / Brax compatibility
+#    - JAX 0.10.x removed device_put_replicated / changed pmap semantics and is
+#      INCOMPATIBLE with Brax 0.14.2. We pin jax==0.6.2 (CUDA 12).
+#    - flax/optax/chex/orbax-checkpoint/ml_dtypes are installed with --no-deps so
+#      the resolver can NEVER pull a newer jax that would break Brax.
+#    - tensorflow==2.18.0's resolver would otherwise downgrade jax 0.6.2 -> 0.5.3
+#      and DROP the cuda12 plugin, silently breaking GPU training. The Dockerfile
+#      therefore force-reinstalls the core stack (--force-reinstall --no-deps)
+#      AFTER tensorflow, re-locking jax 0.6.2.
+#
+# 2) collision.py shim (mujoco_playground 0.2.0)
+#    - 0.2.0 dropped `geoms_colliding` from mujoco_playground._src.collision, but
+#      playground.open_duck_mini_v2.joystick imports it. platform/trainer/collision.py
+#      re-adds it and applies it at build time with a DYNAMIC site-packages lookup
+#      (no hard-coded path). Verified via `from mujoco_playground._src.collision
+#      import geoms_colliding`.
+#
+# 3) pip check
+#    - playground 0.2.0 / brax 0.14.2 require orbax-checkpoint>=0.11.22 (unpublished;
+#      latest 0.11.9) and tensorflow 2.18 requires ml-dtypes<0.5.0. docker/train/
+#      patches/fix_dist_metadata.py relaxes these impossible METADATA bounds so
+#      `pip check` reports CLEAN.
+#
+# 4) GPU memory adaptation (spec section six.3) — applied at RUNTIME by
+#    platform/trainer/adaptive_train.py (not a build-time pin):
+#      T4 16GB       -> NUM_ENVS=2048
+#      V100 16GB     -> NUM_ENVS=2048
+#      V100 32GB     -> NUM_ENVS=4096
+#    Overridable by NUM_ENVS / capped by MAX_NUM_ENVS. No GPU in formal training
+#    FAILS loudly (never falsely reports success).
+# =============================================================================

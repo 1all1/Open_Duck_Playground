@@ -1,0 +1,54 @@
+# Open Duck V1 training — .dockerignore (build context for docker/train/*)
+# Exclude VCS, local caches, runtime artifacts, and secrets. The build copies
+# playground/, platform/, scripts/, docker/ — do NOT ignore those.
+
+# VCS
+.git
+.gitignore
+.git_removed
+_odp_clone
+
+# Local build cache (spec section five)
+.docker-cache/
+buildx/
+pip/
+
+# Runtime / training artifacts (never enter the image)
+training_output/
+output/
+checkpoints/
+tensorboard/
+metrics/
+logs/
+onnx/
+sim2sim/
+**/*.onnx
+**/*.mp4
+**/*.tfevents*
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Temp / secrets
+.tmp/
+.env
+*.env
+*.secret
+*.pem
+*.key
+secrets/
+credentials.json
+**/secrets/**
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

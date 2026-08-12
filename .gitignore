@@ -1,11 +1,47 @@
-Open_Duck_Playground.egg-info/*
-uv.lock
-__pycache__/
-playground/sigmaban2019/
-playground/open_duck_mini_v2_skate/
-robot_saved_obs.pkl
-mujoco_saved_obs.pkl
+# Open Duck V1 training — git ignore
+# Keep build context clean; never commit artifacts, caches, or secrets.
+
+# Build cache (outside repo or here; never committed)
+.docker-cache/
+buildx/
+pip/
+
+# Training outputs (produced at runtime, never in git)
+training_output/
+output/
 checkpoints/
+tensorboard/
+metrics/
+logs/
+onnx/
+sim2sim/
+
+# Temp
 .tmp/
-*.onnx
-*.TXT
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Secrets / credentials / env
+.env
+*.env
+*.secret
+*.pem
+*.key
+secrets/
+credentials.json
+**/secrets/**
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Docker leaves
+.dockerignore.bak

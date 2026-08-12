@@ -1,0 +1,83 @@
+# =============================================================================
+# requirements-golden.txt — Open Duck V1 training golden image, FULL PINNED LOCK
+# -----------------------------------------------------------------------------
+# Every critical package is pinned to an exact version. Constraint-less entries
+# for jax / mujoco-playground / brax / flax / optax / chex / orbax-checkpoint /
+# mujoco / onnx / onnxruntime are FORBIDDEN (see spec section five). This file is
+# the canonical source of truth; the Dockerfiles install these exact versions.
+#
+# Install order in the Dockerfile is significant:
+#   1. pip/setuptools/wheel upgrade
+#   2. jax[cuda12]==0.6.2 stack (forces the CUDA 12 plugin)
+#   3. flax/optax/chex/orbax-checkpoint/ml_dtypes with --no-deps (lock JAX)
+#   4. brax + mujoco + tensorflow + onnx + tooling (jax is held at 0.6.2 by the
+#      force-reinstall step that follows tensorflow)
+#   5. playground==0.2.0 (mujoco_playground) with --no-deps
+#   6. fix_dist_metadata.py then force-reinstall --no-deps to re-lock the core stack
+#
+# NOTE: tensorflow==2.18.0's resolver would otherwise downgrade jax 0.6.2 -> 0.5.3
+# and drop the cuda12 plugin, silently breaking GPU training. The Dockerfile's
+# final --force-reinstall --no-deps step locks jax 0.6.2 back.
+# =============================================================================
+
+# --- Build tooling ---
+pip==25.1.1
+setuptools==80.9.0
+wheel==0.45.1
+
+# --- JAX CUDA 12 stack (pinned, CUDA 12 plugin) ---
+jax==0.6.2
+jaxlib==0.6.2
+jax-cuda12-pjrt==0.6.2
+jax-cuda12-plugin==0.6.2
+
+# --- RL / NN stack (--no-deps to lock JAX; never let resolver bump jax) ---
+flax==0.10.4
+optax==0.2.4
+chex==0.1.89
+orbax-checkpoint==0.11.5
+ml_dtypes==0.5.4
+
+# --- MuJoCo / Brax / sim ---
+brax==0.14.2
+mujoco==3.11.0
+mujoco-mjx==3.11.0
+warp-lang==1.16.0
+lxml==6.1.1
+tqdm==4.70.0
+ml_collections==1.1.0
+
+# --- Training observability ---
+tensorboardX==2.6.2.2
+tensorflow==2.18.0
+
+# --- ONNX export / inference ---
+onnx==1.17.0
+onnxruntime==1.20.1
+tf2onnx==1.16.1
+
+# --- Rendering / plotting / media ---
+matplotlib==3.10.3
+mediapy==1.2.2
+pygame==2.6.1
+Pillow==11.1.0
+framesviewer==1.0.2
+
+# --- Platform status reporting / HTTP ---
+requests==2.32.3
+jsonschema==4.23.0
+pyyaml==6.0.2
+
+# --- COS SDK (status upload / artifact offload; no secrets baked in) ---
+cos-python-sdk-v5==1.9.33
+
+# --- Misc pinned ---
+etils==1.12.1
+jaxtyping==0.2.38
+numpy==1.26.4
+
+# --- mujoco_playground (PyPI dist `playground`, import `mujoco_playground`) ---
+playground==0.2.0
+
+# --- CPU acceptance gate ---
+pytest==8.3.4

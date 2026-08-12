@@ -1,0 +1,124 @@
+# syntax=docker/dockerfile:1.7
+# =============================================================================
+# open-duck-train-deps — STABLE DEPENDENCY IMAGE
+# -----------------------------------------------------------------------------
+# Low-frequency content only: CUDA/cuDNN base + Python 3.11 + system libs +
+# JAX(cuda12) 0.6.2 + MuJoCo 3.11 + Brax 0.14.2 + TensorFlow + ONNX + COS SDK.
+#
+# This image is rebuilt ONLY when base dependencies change. The training image
+# (Dockerfile) does `FROM open-duck-train-deps:...` so editing Open Duck training
+# code never rebuilds this layer.
+#
+# BuildKit cache mounts keep apt + pip downloads on disk across rebuilds, so the
+# daemon is not re-hit for every build (spec section seven / nine).
+#
+# Tag: open-duck-train-deps:cuda12.4-jax0.6.2-v1
+# =============================================================================
+ARG BASE_IMAGE=nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+FROM ${BASE_IMAGE}
+
+# ---- env ----
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV CONTAINER_CUDA_VERSION=12.4.1
+ENV MUJOCO_GL=egl
+ENV JAX_COMPILATION_CACHE_DIR=/opt/training_output/jax_cache
+ENV PYTHONPATH=/opt/open_duck
+
+# ---- apt: system deps, MuJoCo headless render libs (EGL + OSMesa), FFmpeg ----
+# BuildKit apt cache mounts (sharing=locked) persist index/lists across builds.
+# Retry transient mirror 5xx errors automatically.
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/99retries
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
+    apt-get install -y --no-install-recommends --fix-missing \
+        python3.11 python3.11-venv python3.11-dev python3-pip \
+        git curl ca-certificates \
+        libgl1 libglib2.0-0 libegl1 libgles2 libosmesa6 \
+        libxrandr2 libxss1 libxcursor1 libxcomposite1 libxdamage1 \
+        libasound2 libxi6 libxtst6 libxrender1 libfontconfig1 libxshmfence1 \
+        libglu1-mesa patchelf ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN ln -sf /usr/bin/python3.11 /usr/bin/python && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python3
+
+# ---- Python deps (BuildKit pip cache mount) ----
+WORKDIR /build
+COPY docker/train/requirements-golden.txt /build/requirements-golden.txt
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# Core JAX CUDA 12 stack.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir \
+        "jax[cuda12]==0.6.2" "jaxlib==0.6.2" \
+        "jax-cuda12-pjrt==0.6.2" "jax-cuda12-plugin==0.6.2"
+
+# RL/NN stack with --no-deps so the resolver can NEVER pull an incompatible jax
+# (Brax 0.14.2 is incompatible with jax >= 0.7 / 0.10.x).
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir --no-deps \
+        "flax==0.10.4" "optax==0.2.4" "chex==0.1.89" "orbax-checkpoint==0.11.5" "ml_dtypes==0.5.4"
+
+# MuJoCo / Brax / TensorFlow / ONNX / rendering / platform SDKs.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir \
+        "brax==0.14.2" \
+        "mujoco==3.11.0" "lxml==6.1.1" "tqdm==4.70.0" "mujoco-mjx==3.11.0" "warp-lang==1.16.0" \
+        "ml_collections==1.1.0" \
+        "tensorboardX==2.6.2.2" \
+        "onnxruntime==1.20.1" "onnx==1.17.0" "tf2onnx==1.16.1" \
+        "matplotlib==3.10.3" "mediapy==1.2.2" "pygame==2.6.1" "Pillow==11.1.0" \
+        "requests==2.32.3" "jsonschema==4.23.0" "pyyaml==6.0.2" \
+        "cos-python-sdk-v5==1.9.33" \
+        "etils==1.12.1" "jaxtyping==0.2.38" "numpy==1.26.4" \
+        "framesviewer==1.0.2" "tensorflow==2.18.0"
+
+# mujoco_playground (PyPI `playground`, import `mujoco_playground`) — --no-deps;
+# its real runtime deps (lxml/tqdm/mujoco-mjx/warp-lang) are already installed above.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir --no-deps "playground==0.2.0"
+
+# Fix impossible upstream METADATA bounds so `pip check` stays green.
+COPY docker/train/patches/fix_dist_metadata.py /tmp/fix_dist_metadata.py
+RUN python3.11 /tmp/fix_dist_metadata.py
+
+# Counter tensorflow's resolver downgrade of jax: re-lock the core stack at 0.6.2
+# with --force-reinstall --no-deps so NO later step can disturb it.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir --force-reinstall --no-deps \
+        "jax==0.6.2" "jaxlib==0.6.2" \
+        "jax-cuda12-pjrt==0.6.2" "jax-cuda12-plugin==0.6.2" \
+        "flax==0.10.4" "optax==0.2.4" "chex==0.1.89" "orbax-checkpoint==0.11.5" "ml_dtypes==0.5.4"
+
+# pytest for the self-verifying CPU acceptance gate.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.11 -m pip install --no-cache-dir "pytest==8.3.4"
+
+# pip check must be clean in the dependency image.
+RUN python3.11 -m pip check
+
+# Collision-patch path preparation: mujoco_playground is installed here; the
+# geoms_colliding shim itself is applied in the TRAINING image (which carries
+# platform/trainer/collision.py). The deps verify therefore checks only the
+# core stack (joystick import requires the patch and is verified in the golden image).
+RUN python3.11 -c "import mujoco_playground, jax, brax, mujoco, onnxruntime; print('deps core import OK')"
+
+# Directories used at runtime.
+RUN mkdir -p /opt/open_duck /opt/open_duck/platform /opt/training_output /opt/training_output/jax_cache /image-metadata && \
+    python3.11 --version > /image-metadata/python-version.txt 2>&1 && \
+    python3.11 -m pip freeze > /image-metadata/pip-freeze.txt 2>&1 && \
+    python3.11 -m pip check > /image-metadata/pip-check.txt 2>&1
+
+LABEL org.opencontainers.image.title="open-duck-train-deps"
+LABEL org.opencontainers.image.description="Stable deps for Open Duck V1 RL training (CUDA12.4 + JAX0.6.2 + Brax0.14.2 + MuJoCo3.11)"
+LABEL open_duck.cuda="12.4.1"
+LABEL open_duck.cudnn="9"
+LABEL open_duck.python="3.11"
+LABEL open_duck.jax="0.6.2"
+LABEL open_duck.brax="0.14.2"
+LABEL open_duck.mujoco_playground="0.2.0"
