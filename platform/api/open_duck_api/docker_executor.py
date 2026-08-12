@@ -66,6 +66,8 @@ class DockerExecutor:
     def start(
         self,
         task: TaskRecord,
+        *,
+        extra_env: dict[str, str] | None = None,
     ) -> str:
         task.output_dir.mkdir(
             parents=True,
@@ -85,6 +87,9 @@ class DockerExecutor:
 
         if task.num_envs is not None:
             environment["NUM_ENVS"] = str(task.num_envs)
+
+        if extra_env:
+            environment.update(extra_env)
 
         labels = {
             MANAGED_LABEL: "true",
