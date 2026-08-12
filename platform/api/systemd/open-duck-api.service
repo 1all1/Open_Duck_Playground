@@ -1,0 +1,22 @@
+[Unit]
+Description=Open Duck MVP Training API
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=open-duck-api
+Group=open-duck
+SupplementaryGroups=docker
+EnvironmentFile=/etc/open-duck/api.env
+WorkingDirectory=/opt/open-duck
+ExecStart=/opt/open-duck/.venv/bin/uvicorn open_duck_api.main:app --app-dir /opt/open-duck/platform/api --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/open-duck
+
+[Install]
+WantedBy=multi-user.target
