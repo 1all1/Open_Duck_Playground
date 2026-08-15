@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-duck.dev/contracts/training-config.schema.json",
+  "title": "Open Duck Training Runtime Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task",
+    "seed",
+    "timesteps",
+    "evals",
+    "envs",
+    "checkpoint",
+    "sim2sim",
+    "output"
+  ],
+  "properties": {
+    "task": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "timesteps": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "evals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interval", "episodes"],
+      "properties": {
+        "interval": {"type": "integer", "minimum": 1},
+        "episodes": {"type": "integer", "minimum": 1}
+      }
+    },
+    "envs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["num_envs", "max_episode_steps"],
+      "properties": {
+        "num_envs": {"type": "integer", "minimum": 1},
+        "max_episode_steps": {"type": "integer", "minimum": 1}
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interval", "resume_from"],
+      "properties": {
+        "interval": {"type": "integer", "minimum": 1},
+        "resume_from": {
+          "type": ["string", "null"],
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]*$"
+        }
+      }
+    },
+    "sim2sim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "episodes"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "episodes": {"type": "integer", "minimum": 1}
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["directory", "artifact_prefix"],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]*$"
+        },
+        "artifact_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        }
+      }
+    }
+  }
+}
