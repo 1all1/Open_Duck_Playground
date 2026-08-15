@@ -1,0 +1,19 @@
+{
+  "source": {
+    "type": "git",
+    "path": "C:/Users/wx151/Documents/云平台/Open_Duck_Playground",
+    "branch": "mvp-api",
+    "commit": "d5713377dfdbc1c5c904aa0bab8ae657afbce4d7",
+    "worktreeStatus": [
+      "?? .local-data/",
+      "?? dist/",
+      "?? docs/MVP_IMPLEMENTATION_HANDOFF_20260812.md",
+      "?? platform/requirement-dev.txt",
+      "?? platform/requirement.txt"
+    ]
+  },
+  "repository": {
+    "branch": "codex/open-duck-three-image-delivery",
+    "baselineCommit": null
+  }
+}

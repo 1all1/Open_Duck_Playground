@@ -7,6 +7,8 @@ buildx/
 pip/
 
 # Training outputs (produced at runtime, never in git)
+.local-data/
+dist/
 training_output/
 output/
 checkpoints/
