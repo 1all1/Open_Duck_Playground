@@ -14,124 +14,171 @@ from trainer.adaptive_train import (
     _select_latest_onnx_export,
 )
 from trainer.runtime_compat import ensure_mjx_init_compat
-from trainer.artifact_manifest import write_failure
 from trainer.checkpoint_verify import (
-    CheckpointRestoreError,
-    load_checkpoint,
-    one_optimizer_step,
-    save_checkpoint,
-    verify_checkpoint_restore,
+    PolicyWarmStartError,
+    select_latest_runner_checkpoint,
+    verify_policy_warm_start,
 )
 
 
-def _state(step: int = 7) -> dict[str, np.ndarray]:
-    return {
-        "optimizer": np.array([0.25, -0.5], dtype=np.float32),
-        "policy": np.array([1.0, -2.0], dtype=np.float32),
-        "normalizer": np.array([[0.1, -0.2], [1.2, 0.8]], dtype=np.float32),
-        "step": np.array(step, dtype=np.int64),
-        "rng": np.array([123, 456], dtype=np.uint32),
-    }
+def _real_policy_checkpoint_payload() -> list[dict]:
+    return [
+        {
+            "count": {
+                "hi": np.array(0, dtype=np.uint32),
+                "lo": np.array(16, dtype=np.uint32),
+            },
+            "mean": {
+                "state": np.zeros(2, dtype=np.float32),
+                "privileged_state": np.zeros(3, dtype=np.float32),
+            },
+            "std": {
+                "state": np.ones(2, dtype=np.float32),
+                "privileged_state": np.ones(3, dtype=np.float32),
+            },
+            "std_eps": np.array(1e-6, dtype=np.float32),
+            "summed_variance": {
+                "state": np.ones(2, dtype=np.float32),
+                "privileged_state": np.ones(3, dtype=np.float32),
+            },
+        },
+        {
+            "params": {
+                "dense": {
+                    "kernel": np.array([[1.0, -1.0], [0.5, 0.25]], dtype=np.float32),
+                    "bias": np.zeros(2, dtype=np.float32),
+                }
+            }
+        },
+        {
+            "params": {
+                "dense": {
+                    "kernel": np.ones((3, 1), dtype=np.float32),
+                    "bias": np.zeros(1, dtype=np.float32),
+                }
+            }
+        },
+    ]
 
 
-def test_checkpoint_reloads_every_training_component_and_continues_one_step(
+def _save_real_orbax_checkpoint(path: Path, payload: list[dict]) -> None:
+    ocp = pytest.importorskip("orbax.checkpoint")
+    ocp.PyTreeCheckpointer().save(path.resolve(), payload)
+
+
+def _make_test_policy(params, deterministic: bool):
+    assert deterministic is True
+    kernel = np.asarray(params[1]["params"]["dense"]["kernel"])
+    bias = np.asarray(params[1]["params"]["dense"]["bias"])
+
+    def policy(observation, _key):
+        return np.asarray(observation["state"]) @ kernel + bias, {}
+
+    return policy
+
+
+def test_real_orbax_checkpoint_proves_only_policy_warm_start_capability(
     tmp_path: Path,
 ) -> None:
-    initial = _state()
-    checkpoint = tmp_path / "checkpoints" / "step-7"
-    save_checkpoint(checkpoint, initial)
-    for value in initial.values():
-        value[...] = 0
+    checkpoint = tmp_path / "2026_08_15_074448_22937600"
+    _save_real_orbax_checkpoint(checkpoint, _real_policy_checkpoint_payload())
+    report_path = tmp_path / "metrics" / "checkpoint_warm_start.json"
 
-    restored = load_checkpoint(checkpoint)
-    np.testing.assert_array_equal(
-        restored["optimizer"], np.array([0.25, -0.5], dtype=np.float32)
-    )
-    np.testing.assert_array_equal(
-        restored["policy"], np.array([1.0, -2.0], dtype=np.float32)
-    )
-    np.testing.assert_array_equal(
-        restored["normalizer"],
-        np.array([[0.1, -0.2], [1.2, 0.8]], dtype=np.float32),
-    )
-    assert int(restored["step"]) == 7
-    np.testing.assert_array_equal(
-        restored["rng"], np.array([123, 456], dtype=np.uint32)
-    )
-
-    continued = tmp_path / "checkpoints" / "step-8"
-    report = verify_checkpoint_restore(
+    evidence = verify_policy_warm_start(
         checkpoint,
-        update_fn=one_optimizer_step,
-        continued_checkpoint=continued,
-        report_path=tmp_path / "checkpoint_restore.json",
-        checkpoint_path_for_manifest="checkpoints/step-8/state.npz",
+        make_policy=_make_test_policy,
+        report_path=report_path,
+        checkpoint_path_for_manifest=checkpoint.name,
     )
-    reloaded = load_checkpoint(continued)
 
-    assert report == {
+    assert evidence == {
         "passed": True,
-        "checkpoint_path": "checkpoints/step-8/state.npz",
-        "restored_step": 7,
-        "continued_step": 8,
+        "mode": "policy_warm_start",
+        "checkpoint_path": "2026_08_15_074448_22937600",
+        "restored_components": ["normalizer", "policy", "value"],
+        "missing_components": [
+            "optimizer_state",
+            "training_rng",
+            "environment_rng",
+            "global_step",
+        ],
+        "full_training_resume": False,
+        "leaf_count": 13,
+        "action_shape": [1, 2],
+        "action_dtype": "float32",
+        "action_finite": True,
     }
-    assert int(reloaded["step"]) == 8
-    assert not np.array_equal(reloaded["policy"], restored["policy"])
-    assert not np.array_equal(reloaded["optimizer"], restored["optimizer"])
-    assert not np.array_equal(reloaded["normalizer"], restored["normalizer"])
-    assert not np.array_equal(reloaded["rng"], restored["rng"])
-    assert json.loads(
-        (tmp_path / "checkpoint_restore.json").read_text(encoding="utf-8")
-    ) == report
+    assert json.loads(report_path.read_text(encoding="utf-8")) == evidence
 
 
-@pytest.mark.parametrize("damage", ["missing_state", "missing_metadata", "corrupt_state"])
-def test_missing_or_corrupt_checkpoint_fails_without_success_manifest(
-    tmp_path: Path, damage: str
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda payload: payload.pop(), "three-item"),
+        (
+            lambda payload: payload[0]["mean"].update(
+                state=np.array([np.nan, 0.0], dtype=np.float32)
+            ),
+            "finite",
+        ),
+        (lambda payload: payload[1].pop("params"), "policy"),
+    ],
+)
+def test_policy_warm_start_rejects_missing_or_nonfinite_real_checkpoint_state(
+    tmp_path: Path, mutation, message: str
 ) -> None:
-    checkpoint = tmp_path / "checkpoints" / "step-7"
-    save_checkpoint(checkpoint, _state())
-    stale_manifest = tmp_path / "manifest.json"
-    stale_manifest.write_text('{"stale": true}', encoding="utf-8")
-    if damage == "missing_state":
-        (checkpoint / "state.npz").unlink()
-    elif damage == "missing_metadata":
-        (checkpoint / "metadata.json").unlink()
-    else:
-        (checkpoint / "state.npz").write_bytes(b"not-an-npz")
+    payload = _real_policy_checkpoint_payload()
+    mutation(payload)
+    checkpoint = tmp_path / "damaged"
+    _save_real_orbax_checkpoint(checkpoint, payload)
 
-    with pytest.raises(CheckpointRestoreError):
-        try:
-            verify_checkpoint_restore(
-                checkpoint,
-                update_fn=one_optimizer_step,
-                continued_checkpoint=tmp_path / "checkpoints" / "step-8",
-                report_path=tmp_path / "checkpoint_restore.json",
-                checkpoint_path_for_manifest="checkpoints/step-8/state.npz",
-            )
-        except CheckpointRestoreError as error:
-            write_failure(tmp_path, str(error), {"phase": "checkpoint_restore"})
-            raise
+    with pytest.raises(PolicyWarmStartError, match=message):
+        verify_policy_warm_start(
+            checkpoint,
+            make_policy=_make_test_policy,
+            report_path=tmp_path / "checkpoint_warm_start.json",
+            checkpoint_path_for_manifest="damaged",
+        )
 
-    assert (tmp_path / "failure.json").is_file()
-    assert not stale_manifest.exists()
-    assert not (tmp_path / "checkpoints" / "step-8").exists()
+    assert not (tmp_path / "checkpoint_warm_start.json").exists()
 
 
-def test_checkpoint_with_missing_training_component_is_rejected(tmp_path: Path) -> None:
-    state = _state()
-    del state["rng"]
+def test_training_entry_checkpoint_gate_uses_runner_orbax_policy_warm_start(
+    tmp_path: Path,
+) -> None:
+    checkpoint = tmp_path / "2026_08_15_074448_22937600"
+    _save_real_orbax_checkpoint(checkpoint, _real_policy_checkpoint_payload())
 
-    with pytest.raises(CheckpointRestoreError, match="rng"):
-        save_checkpoint(tmp_path / "incomplete", state)
+    evidence = _run_checkpoint_acceptance(
+        tmp_path,
+        checkpoint_path=checkpoint,
+        make_policy=_make_test_policy,
+    )
+
+    assert evidence["mode"] == "policy_warm_start"
+    assert evidence["checkpoint_path"] == checkpoint.name
+    assert evidence["full_training_resume"] is False
+    assert not (tmp_path / "checkpoints" / "acceptance-step-0").exists()
+    assert not (tmp_path / "checkpoints" / "acceptance-step-1").exists()
+    assert json.loads(
+        (tmp_path / "metrics" / "checkpoint_warm_start.json").read_text(
+            encoding="utf-8"
+        )
+    ) == evidence
 
 
-def test_training_entry_checkpoint_acceptance_restores_and_continues(tmp_path: Path) -> None:
-    evidence = _run_checkpoint_acceptance(tmp_path)
+def test_training_entry_selects_latest_real_runner_checkpoint_not_onnx_alias(
+    tmp_path: Path,
+) -> None:
+    older = tmp_path / "2026_08_15_074448_100"
+    newer = tmp_path / "2026_08_15_074448_200"
+    alias_stem = tmp_path / "ONNX"
+    malformed = tmp_path / "2026_08_15_not-a-step"
+    for candidate in (older, newer, alias_stem, malformed):
+        candidate.mkdir()
+        (candidate / "_METADATA").write_text("{}", encoding="utf-8")
 
-    assert evidence["passed"] is True
-    assert evidence["checkpoint_path"] == "checkpoints/acceptance-step-1/state.npz"
-    assert int(load_checkpoint(tmp_path / "checkpoints" / "acceptance-step-1")["step"]) == 1
+    assert select_latest_runner_checkpoint(tmp_path) == newer
 
 
 def test_training_entry_selects_latest_real_export_not_compatibility_aliases(

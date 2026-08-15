@@ -34,9 +34,8 @@ from typing import Any, Dict, List, Optional
 from trainer.reporter import StatusReporter
 from trainer import artifact_manifest
 from trainer.checkpoint_verify import (
-    one_optimizer_step,
-    save_checkpoint,
-    verify_checkpoint_restore,
+    select_latest_runner_checkpoint,
+    verify_policy_warm_start,
 )
 from trainer.onnx_parity import (
     StructuredObservationAdapter,
@@ -194,31 +193,21 @@ def _select_latest_onnx_export(output_dir: str | Path) -> Path:
     return max(exports, key=lambda path: path.stat().st_mtime_ns)
 
 
-def _run_checkpoint_acceptance(output_dir: str | Path) -> Dict[str, Any]:
-    import numpy as np
-
+def _run_checkpoint_acceptance(
+    output_dir: str | Path, *, checkpoint_path: str | Path, make_policy: Any
+) -> Dict[str, Any]:
     root = Path(output_dir)
-    initial_path = root / "checkpoints" / "acceptance-step-0"
-    continued_path = root / "checkpoints" / "acceptance-step-1"
-    state = {
-        "optimizer": np.array([0.25, -0.5], dtype=np.float32),
-        "policy": np.array([1.0, -2.0], dtype=np.float32),
-        "normalizer": np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32),
-        "step": np.array(0, dtype=np.int64),
-        "rng": np.array([0, 1], dtype=np.uint32),
-    }
-    save_checkpoint(initial_path, state)
-    report = verify_checkpoint_restore(
-        initial_path,
-        update_fn=one_optimizer_step,
-        continued_checkpoint=continued_path,
-        report_path=root / "metrics" / "checkpoint_restore.json",
-        checkpoint_path_for_manifest="checkpoints/acceptance-step-1/state.npz",
+    checkpoint = Path(checkpoint_path)
+    try:
+        relative_checkpoint = checkpoint.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError as error:
+        raise RuntimeError("runner checkpoint must be inside OUTPUT_DIR") from error
+    return verify_policy_warm_start(
+        checkpoint,
+        make_policy=make_policy,
+        report_path=root / "metrics" / "checkpoint_warm_start.json",
+        checkpoint_path_for_manifest=relative_checkpoint,
     )
-    return {
-        "passed": report["passed"],
-        "checkpoint_path": report["checkpoint_path"],
-    }
 
 
 def _jax_inference_policy(make_policy: Any, params: Any) -> Any:
@@ -416,7 +405,11 @@ def main() -> int:
             "sample_count": parity_report["sample_count"],
         }
 
-        checkpoint_evidence = _run_checkpoint_acceptance(output_dir)
+        checkpoint_evidence = _run_checkpoint_acceptance(
+            output_dir,
+            checkpoint_path=select_latest_runner_checkpoint(output_dir),
+            make_policy=captured_policy["make_policy"],
+        )
         reporter.checkpoint_saved(path=checkpoint_evidence["checkpoint_path"])
 
         if not sim2sim_enabled:
@@ -440,7 +433,10 @@ def main() -> int:
             output_dir=output_dir,
             verification={
                 "onnx_parity": parity_evidence,
-                "checkpoint_restore": checkpoint_evidence,
+                "checkpoint_restore": {
+                    "passed": checkpoint_evidence["passed"],
+                    "checkpoint_path": checkpoint_evidence["checkpoint_path"],
+                },
                 "sim2sim": sim2sim_evidence,
             },
         )

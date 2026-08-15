@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,7 +86,9 @@ def _require_successful_verification(
     checkpoint = output_dir / verification["checkpoint_restore"].get(
         "checkpoint_path", ""
     )
-    if not checkpoint.is_file():
+    if not checkpoint.exists() or (
+        checkpoint.is_dir() and not any(path.is_file() for path in checkpoint.rglob("*"))
+    ):
         raise ValueError("checkpoint_restore checkpoint_path is missing")
     best = output_dir / "onnx" / "best.onnx"
     final = output_dir / "onnx" / "final.onnx"
@@ -97,10 +100,15 @@ def build_manifest(
     output_dir: str | Path,
     *,
     verification: dict[str, Any],
+    required_artifact_paths: tuple[str, ...] = (),
     **_obsolete_metadata: Any,
 ) -> dict[str, Any]:
     root = Path(output_dir)
     _require_successful_verification(root, verification)
+    for relative_path in required_artifact_paths:
+        required = root / relative_path
+        if not required.is_file():
+            raise ValueError(f"required manifest artifact is missing: {relative_path}")
     manifest = {
         "schema": "open-duck-train-manifest/v1",
         "artifacts": _artifacts(root),
@@ -108,9 +116,19 @@ def build_manifest(
     }
     if not manifest["artifacts"]:
         raise ValueError("cannot create an empty success manifest")
-    (root / "manifest.json").write_text(
+    actual_paths = {artifact["path"] for artifact in manifest["artifacts"]}
+    missing_records = set(required_artifact_paths).difference(actual_paths)
+    if missing_records:
+        raise ValueError(
+            "required manifest artifacts were not recorded: "
+            + ", ".join(sorted(missing_records))
+        )
+    manifest_path = root / "manifest.json"
+    temporary = root / ".manifest.json.tmp"
+    temporary.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    os.replace(temporary, manifest_path)
     return manifest
 
 
