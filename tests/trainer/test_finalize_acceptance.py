@@ -179,6 +179,9 @@ def _inputs(tmp_path: Path) -> tuple[Path, Path]:
         json.dumps(
             {
                 "survival_time": 30.0,
+                "step_count": 1500,
+                "control_dt": 0.02,
+                "rendered_frame_count": 500,
                 "vx_error": 0.0,
                 "vy_error": 0.0,
                 "wz_error": 0.0,
@@ -256,6 +259,61 @@ def test_split_process_finalizer_recomputes_parity_and_rejects_forged_pass_json(
             output_dir=output,
             make_policy=_make_policy,
             video_probe=lambda _path: 500,
+        )
+
+    assert not (output / "manifest.json").exists()
+    assert (output / "failure.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda metrics: metrics.pop("step_count"), "step_count"),
+        (lambda metrics: metrics.update(step_count=1499), "step_count"),
+        (lambda metrics: metrics.update(control_dt=0.025), "control_dt"),
+        (
+            lambda metrics: metrics.update(rendered_frame_count=499),
+            "rendered_frame_count",
+        ),
+        (lambda metrics: metrics.pop("vx_error"), "vx_error"),
+    ],
+)
+def test_split_process_finalizer_rejects_missing_or_forged_rollout_observations(
+    tmp_path: Path, mutation, message: str
+) -> None:
+    training, sim2sim = _inputs(tmp_path)
+    metrics_path = sim2sim / "sim2sim" / "metrics.json"
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    mutation(metrics)
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+    output = tmp_path / "rejected"
+
+    with pytest.raises(FinalizeAcceptanceError, match=message):
+        finalize_split_process_acceptance(
+            training_output=training,
+            sim2sim_output=sim2sim,
+            output_dir=output,
+            make_policy=_make_policy,
+            video_probe=lambda _path: 500,
+        )
+
+    assert not (output / "manifest.json").exists()
+    assert (output / "failure.json").is_file()
+
+
+def test_split_process_finalizer_rejects_video_count_that_disagrees_with_metrics(
+    tmp_path: Path,
+) -> None:
+    training, sim2sim = _inputs(tmp_path)
+    output = tmp_path / "rejected"
+
+    with pytest.raises(FinalizeAcceptanceError, match="frame"):
+        finalize_split_process_acceptance(
+            training_output=training,
+            sim2sim_output=sim2sim,
+            output_dir=output,
+            make_policy=_make_policy,
+            video_probe=lambda _path: 499,
         )
 
     assert not (output / "manifest.json").exists()

@@ -25,6 +25,8 @@ from trainer.runtime_compat import prepare_mjx_runtime
 
 
 ACCEPTANCE_DURATION_SECONDS = 30.0
+CONTROL_DT_SECONDS = 0.02
+RENDER_EVERY_STEPS = 3
 
 
 class Sim2SimAcceptanceError(RuntimeError):
@@ -43,6 +45,18 @@ def _require_finite_metrics(value: Any, path: str = "metrics") -> None:
             raise Sim2SimAcceptanceError(f"{path} must contain only finite values")
 
 
+def _required_numeric_metric(metrics: Dict[str, Any], name: str) -> float:
+    if name not in metrics:
+        raise Sim2SimAcceptanceError(f"Sim2Sim metric {name} is required")
+    value = metrics[name]
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        raise Sim2SimAcceptanceError(f"Sim2Sim metric {name} must be numeric")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise Sim2SimAcceptanceError(f"Sim2Sim metric {name} must be finite")
+    return numeric
+
+
 def build_acceptance_evidence(
     metrics: Dict[str, Any], *, duration_seconds: float, episodes: int
 ) -> Dict[str, Any]:
@@ -57,13 +71,14 @@ def build_acceptance_evidence(
     _require_finite_metrics(metrics)
     if metrics.get("nan_inf_detected") is not False:
         raise Sim2SimAcceptanceError("Sim2Sim detected NaN/Inf")
-    survival = float(metrics.get("survival_time", 0.0))
+    survival = _required_numeric_metric(metrics, "survival_time")
     if survival < ACCEPTANCE_DURATION_SECONDS:
         raise Sim2SimAcceptanceError("Sim2Sim survival was shorter than 30 seconds")
+    _required_numeric_metric(metrics, "mean_reward")
     tracking_error = max(
-        abs(float(metrics.get("vx_error", 0.0))),
-        abs(float(metrics.get("vy_error", 0.0))),
-        abs(float(metrics.get("wz_error", 0.0))),
+        abs(_required_numeric_metric(metrics, "vx_error")),
+        abs(_required_numeric_metric(metrics, "vy_error")),
+        abs(_required_numeric_metric(metrics, "wz_error")),
     )
     return {"passed": True, "episodes": int(episodes), "tracking_error": tracking_error}
 
@@ -123,7 +138,8 @@ def run_eval(
     state = env.reset(rng)
     step_fn = jax.jit(env.step)
 
-    steps = max(1, int(duration_seconds / 0.02))  # ctrl_dt = 0.02
+    steps = max(1, int(duration_seconds / CONTROL_DT_SECONDS))
+    completed_steps = 0
     rewards = []
     nan_inf = False
     frames = []
@@ -141,8 +157,9 @@ def run_eval(
         if not np.all(np.isfinite(obs)) or not np.all(np.isfinite(action)):
             nan_inf = True
         state = step_fn(state, action)
+        completed_steps += 1
         rewards.append(float(np.asarray(state.reward).mean()) if hasattr(state, "reward") else 0.0)
-        if mediapy is not None and t % 3 == 0:
+        if mediapy is not None and t % RENDER_EVERY_STEPS == 0:
             try:
                 frames.append(np.asarray(env.render(state)))  # type: ignore
             except Exception:
@@ -151,7 +168,12 @@ def run_eval(
     mean_reward = float(np.mean(rewards)) if rewards else 0.0
 
     metrics: Dict[str, Any] = {
-        "survival_time": round(min(steps * 0.02, duration_seconds), 3),
+        "survival_time": round(
+            min(completed_steps * CONTROL_DT_SECONDS, duration_seconds), 3
+        ),
+        "step_count": completed_steps,
+        "control_dt": CONTROL_DT_SECONDS,
+        "rendered_frame_count": len(frames),
         "target_vx": 0.0,
         "actual_vx": 0.0,
         "vx_error": 0.0,

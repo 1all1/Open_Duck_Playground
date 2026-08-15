@@ -29,6 +29,7 @@ from trainer.onnx_parity import (
 )
 from trainer.sim2sim_eval import (
     ACCEPTANCE_DURATION_SECONDS,
+    CONTROL_DT_SECONDS,
     build_acceptance_evidence,
 )
 
@@ -37,6 +38,8 @@ REQUIRED_MANIFEST_ARTIFACTS = (
     "metrics/checkpoint_warm_start.json",
     "metrics/process_topology.json",
 )
+EXPECTED_SIM2SIM_STEPS = 1500
+EXPECTED_SIM2SIM_FRAMES = 500
 
 
 class FinalizeAcceptanceError(RuntimeError):
@@ -185,6 +188,54 @@ def _probe_video_frames(path: Path) -> int:
     return int(frames.shape[0])
 
 
+def _validate_sim2sim_execution(metrics: dict[str, Any]) -> tuple[int, float, int]:
+    for name in ("step_count", "control_dt", "rendered_frame_count"):
+        if name not in metrics:
+            raise FinalizeAcceptanceError(f"Sim2Sim metric {name} is required")
+    step_count = metrics["step_count"]
+    rendered_frame_count = metrics["rendered_frame_count"]
+    control_dt = metrics["control_dt"]
+    if isinstance(step_count, bool) or not isinstance(step_count, int):
+        raise FinalizeAcceptanceError("Sim2Sim step_count must be an integer")
+    if isinstance(rendered_frame_count, bool) or not isinstance(
+        rendered_frame_count, int
+    ):
+        raise FinalizeAcceptanceError(
+            "Sim2Sim rendered_frame_count must be an integer"
+        )
+    if isinstance(control_dt, bool) or not isinstance(
+        control_dt, (int, float, np.number)
+    ):
+        raise FinalizeAcceptanceError("Sim2Sim control_dt must be numeric")
+    control_dt_value = float(control_dt)
+    if not math.isfinite(control_dt_value) or not math.isclose(
+        control_dt_value, CONTROL_DT_SECONDS, rel_tol=0.0, abs_tol=1e-12
+    ):
+        raise FinalizeAcceptanceError(
+            f"Sim2Sim control_dt must be {CONTROL_DT_SECONDS:g}"
+        )
+    if step_count != EXPECTED_SIM2SIM_STEPS:
+        raise FinalizeAcceptanceError(
+            f"Sim2Sim step_count {step_count} != {EXPECTED_SIM2SIM_STEPS}"
+        )
+    if rendered_frame_count != EXPECTED_SIM2SIM_FRAMES:
+        raise FinalizeAcceptanceError(
+            "Sim2Sim rendered_frame_count "
+            f"{rendered_frame_count} != {EXPECTED_SIM2SIM_FRAMES}"
+        )
+    observed_duration = step_count * control_dt_value
+    if not math.isclose(
+        observed_duration,
+        ACCEPTANCE_DURATION_SECONDS,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise FinalizeAcceptanceError(
+            "Sim2Sim observed step_count * control_dt did not equal 30 seconds"
+        )
+    return step_count, control_dt_value, rendered_frame_count
+
+
 def _checkpoint_tree_sha256(path: Path) -> str:
     import hashlib
 
@@ -281,14 +332,17 @@ def finalize_split_process_acceptance(
         video_source = sim2sim_result / "evaluation.mp4"
         log_source = sim2sim_result / "evaluation.log"
         metrics = _read_json(metrics_source, "Sim2Sim metrics")
+        step_count, control_dt, rendered_frame_count = _validate_sim2sim_execution(
+            metrics
+        )
         sim2sim_evidence = build_acceptance_evidence(
             metrics, duration_seconds=ACCEPTANCE_DURATION_SECONDS, episodes=1
         )
         frame_count = int((video_probe or _probe_video_frames)(video_source))
-        expected_frames = int(ACCEPTANCE_DURATION_SECONDS / 0.02 / 3)
-        if frame_count != expected_frames:
+        if frame_count != rendered_frame_count:
             raise FinalizeAcceptanceError(
-                f"evaluation.mp4 frame count {frame_count} != {expected_frames}"
+                "evaluation.mp4 frame count "
+                f"{frame_count} != metrics rendered_frame_count {rendered_frame_count}"
             )
         for source in (metrics_source, video_source, log_source):
             _copy_exact(source, output / "sim2sim" / source.name)
@@ -313,7 +367,8 @@ def finalize_split_process_acceptance(
             "sim2sim_video_sha256": artifact_manifest.sha256_file(
                 output / "sim2sim" / "evaluation.mp4"
             ),
-            "sim2sim_step_count": int(ACCEPTANCE_DURATION_SECONDS / 0.02),
+            "sim2sim_step_count": step_count,
+            "sim2sim_control_dt": control_dt,
             "sim2sim_frame_count": frame_count,
         }
         _write_json_atomic(output / "metrics" / "process_topology.json", topology)

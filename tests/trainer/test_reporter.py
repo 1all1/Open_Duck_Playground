@@ -229,7 +229,13 @@ def test_sim2sim_rollout_reuses_one_compiled_step_callable(
     assert environment.step_calls == 6
     assert environment.render_calls == 2
     assert metrics["survival_time"] == 0.12
+    assert metrics["step_count"] == 6
+    assert metrics["control_dt"] == 0.02
+    assert metrics["rendered_frame_count"] == 2
     assert metrics["mean_reward"] == 3.5
     assert video_writes == [(str(tmp_path / "sim2sim" / "evaluation.mp4"), 2, 30)]
-    assert (tmp_path / "sim2sim" / "metrics.json").is_file()
+    persisted_metrics = json.loads(
+        (tmp_path / "sim2sim" / "metrics.json").read_text(encoding="utf-8")
+    )
+    assert persisted_metrics == metrics
     assert (tmp_path / "sim2sim" / "evaluation.log").is_file()
