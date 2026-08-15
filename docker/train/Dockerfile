@@ -36,6 +36,11 @@ COPY playground /opt/open_duck/playground
 # ---- Layer 4: platform/trainer entry + patches ----
 COPY platform/trainer /opt/open_duck/platform/trainer
 
+# The training runtime has no cloud control-plane responsibility or cloud SDK.
+# Uninstall defensively so an older locally cached deps image cannot leak it in.
+RUN python3.11 -m pip uninstall -y cos-python-sdk-v5 && \
+    python3.11 -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('qcloud_cos') else 0)"
+
 # Apply the collision.py shim to the installed mujoco_playground (dynamic lookup).
 # Build FAILS if the patch cannot be applied/verified.
 RUN PYTHONPATH=/opt/open_duck:/opt/open_duck/platform python3.11 -c \
@@ -43,7 +48,8 @@ RUN PYTHONPATH=/opt/open_duck:/opt/open_duck/platform python3.11 -c \
 
 # ---- Layer 5: entrypoint ----
 COPY docker/train/entrypoint.sh /opt/open_duck/entrypoint.sh
-RUN chmod +x /opt/open_duck/entrypoint.sh
+RUN sed -i 's/\r$//' /opt/open_duck/entrypoint.sh && \
+    chmod +x /opt/open_duck/entrypoint.sh
 
 # Final metadata: confirm clean dependency graph + record versions.
 RUN python3.11 -m pip check && \
@@ -54,11 +60,12 @@ RUN python3.11 -m pip check && \
 
 # ---- non-root runtime user; output dir must stay writable ----
 RUN useradd -m -u 1000 duck && \
-    mkdir -p /opt/training_output/checkpoints /opt/training_output/tensorboard \
+    mkdir -p /opt/open_duck/.tmp \
+             /opt/training_output/checkpoints /opt/training_output/tensorboard \
              /opt/training_output/metrics /opt/training_output/logs \
              /opt/training_output/onnx /opt/training_output/sim2sim \
              /opt/training_output/jax_cache && \
-    chown -R duck:duck /opt/training_output /opt/open_duck/platform
+    chown -R duck:duck /opt/training_output /opt/open_duck/platform /opt/open_duck/.tmp
 
 USER duck
 WORKDIR /opt/open_duck

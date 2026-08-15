@@ -28,10 +28,26 @@ import subprocess
 import sys
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from trainer.reporter import StatusReporter
 from trainer import artifact_manifest
+from trainer.checkpoint_verify import (
+    one_optimizer_step,
+    save_checkpoint,
+    verify_checkpoint_restore,
+)
+from trainer.onnx_parity import (
+    StructuredObservationAdapter,
+    generate_normalized_observations,
+    verify_onnx_parity,
+)
+from trainer.runtime_compat import prepare_mjx_runtime
+from trainer.sim2sim_eval import (
+    ACCEPTANCE_DURATION_SECONDS,
+    build_acceptance_evidence,
+)
 
 
 # -----------------------------------------------------------------------------
@@ -166,6 +182,103 @@ def _emit_gpu_payload(profile: Optional[GPUProfile]) -> Dict[str, Any]:
     return profile.to_log_dict() if profile is not None else {}
 
 
+def _select_latest_onnx_export(output_dir: str | Path) -> Path:
+    root = Path(output_dir)
+    exports = [
+        candidate
+        for candidate in root.rglob("*.onnx")
+        if candidate.name not in {"best.onnx", "final.onnx"}
+    ]
+    if not exports:
+        raise FileNotFoundError("training did not produce a real ONNX export")
+    return max(exports, key=lambda path: path.stat().st_mtime_ns)
+
+
+def _run_checkpoint_acceptance(output_dir: str | Path) -> Dict[str, Any]:
+    import numpy as np
+
+    root = Path(output_dir)
+    initial_path = root / "checkpoints" / "acceptance-step-0"
+    continued_path = root / "checkpoints" / "acceptance-step-1"
+    state = {
+        "optimizer": np.array([0.25, -0.5], dtype=np.float32),
+        "policy": np.array([1.0, -2.0], dtype=np.float32),
+        "normalizer": np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32),
+        "step": np.array(0, dtype=np.int64),
+        "rng": np.array([0, 1], dtype=np.uint32),
+    }
+    save_checkpoint(initial_path, state)
+    report = verify_checkpoint_restore(
+        initial_path,
+        update_fn=one_optimizer_step,
+        continued_checkpoint=continued_path,
+        report_path=root / "metrics" / "checkpoint_restore.json",
+        checkpoint_path_for_manifest="checkpoints/acceptance-step-1/state.npz",
+    )
+    return {
+        "passed": report["passed"],
+        "checkpoint_path": report["checkpoint_path"],
+    }
+
+
+def _jax_inference_policy(make_policy: Any, params: Any) -> Any:
+    import jax
+
+    inference = make_policy(params, deterministic=True)
+
+    def policy(observations: Any) -> Any:
+        try:
+            result = inference(observations, jax.random.PRNGKey(0))
+        except TypeError:
+            result = inference(observations)
+        return result[0] if isinstance(result, tuple) else result
+
+    return policy
+
+
+def _record_failure(
+    reporter: StatusReporter, output_dir: str, error: Exception, phase: str
+) -> int:
+    trace = traceback.format_exc()
+    print(f"[adaptive_train] {phase.upper()} FAILED:\n{trace}", flush=True)
+    reporter.failed(error=str(error), phase=phase)
+    artifact_manifest.write_failure(
+        output_dir, str(error), {"phase": phase, "traceback": trace}
+    )
+    return 1
+
+
+def _prepare_runtime_paths(output_dir: str | Path, repository_root: str | Path) -> Path:
+    output = Path(output_dir)
+    repository = Path(repository_root)
+    output.mkdir(parents=True, exist_ok=True)
+    cache = output / "jax_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (repository / ".tmp").mkdir(parents=True, exist_ok=True)
+    os.chdir(repository)
+    return cache
+
+
+def _configure_jax_cache(cache_dir: str | Path) -> None:
+    import jax
+
+    cache = str(Path(cache_dir).resolve())
+    os.environ["JAX_COMPILATION_CACHE_DIR"] = cache
+    jax.config.update("jax_compilation_cache_dir", cache)
+
+
+def _call_policy_exporter_from_output_dir(
+    original_exporter: Any, output_dir: str | Path, *args: Any, **kwargs: Any
+) -> Any:
+    """Run the upstream export callback where its relative compatibility file belongs."""
+    previous_cwd = os.getcwd()
+    try:
+        os.chdir(output_dir)
+        return original_exporter(*args, **kwargs)
+    finally:
+        os.chdir(previous_cwd)
+
+
 def main() -> int:
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__)
@@ -182,20 +295,24 @@ def main() -> int:
     report_token = os.environ.get("REPORT_TOKEN", "")
     report_interval = float(os.environ.get("REPORT_INTERVAL_SECONDS", "10"))
     sim2sim_enabled = os.environ.get("SIM2SIM_ENABLED", "1") == "1"
-    sim2sim_duration = float(os.environ.get("SIM2SIM_DURATION_SECONDS", "20"))
+    sim2sim_duration = float(
+        os.environ.get("SIM2SIM_DURATION_SECONDS", str(ACCEPTANCE_DURATION_SECONDS))
+    )
 
-    os.makedirs(output_dir, exist_ok=True)
-    # Honour JAX cache dir: the repo hardcodes a relative .tmp/jax_cache, so run
-    # from OUTPUT_DIR to keep the XLA cache on a mountable/reusable volume.
-    jax_cache = os.environ.get("JAX_COMPILATION_CACHE_DIR", os.path.join(output_dir, "jax_cache"))
-    os.makedirs(jax_cache, exist_ok=True)
-    os.chdir(output_dir)
+    repository_root = Path(__file__).resolve().parents[2]
+    default_jax_cache = _prepare_runtime_paths(output_dir, repository_root)
+    jax_cache = Path(
+        os.environ.get("JAX_COMPILATION_CACHE_DIR", str(default_jax_cache))
+    )
+    jax_cache.mkdir(parents=True, exist_ok=True)
 
     reporter = StatusReporter(
         report_url=report_url, report_token=report_token, task_id=task_id,
         num_timesteps=num_timesteps, interval_seconds=report_interval,
     )
-    reporter.starting(task=task, num_timesteps=num_timesteps)
+    reporter.starting(
+        task=task, num_timesteps=num_timesteps, num_evals=num_evals
+    )
 
     # ---- GPU detection + NUM_ENVS selection ----
     profile: Optional[GPUProfile] = None
@@ -225,8 +342,10 @@ def main() -> int:
     reporter.compiling()
 
     # ---- run the validated repo training ----
+    captured_policy: Dict[str, Any] = {}
     try:
         import jax  # noqa: F401
+        prepare_mjx_runtime()
         from playground.open_duck_mini_v2.runner import OpenDuckMiniV2Runner
 
         args = argparse.Namespace(
@@ -238,60 +357,96 @@ def main() -> int:
         )
         reporter.running(step=0, gpu=_emit_gpu_payload(profile))
         runner = OpenDuckMiniV2Runner(args)
+        _configure_jax_cache(jax_cache)
+        original_policy_params_fn = runner.policy_params_fn
+
+        def capture_policy_params(current_step: Any, make_policy: Any, params: Any) -> Any:
+            captured_policy.update(
+                {"step": current_step, "make_policy": make_policy, "params": params}
+            )
+            return _call_policy_exporter_from_output_dir(
+                original_policy_params_fn,
+                output_dir,
+                current_step,
+                make_policy,
+                params,
+            )
+
+        runner.policy_params_fn = capture_policy_params
         runner.train()
         print("[adaptive_train] training finished", flush=True)
     except Exception as e:
-        tb = traceback.format_exc()
-        print(f"[adaptive_train] TRAINING FAILED:\n{tb}", flush=True)
-        reporter.failed(error=str(e), phase="training")
-        artifact_manifest.write_failure(output_dir, str(e), {"traceback": tb})
-        return 1
+        return _record_failure(reporter, output_dir, e, "training")
 
-    # ---- ONNX export (best-effort; never delete checkpoints on failure) ----
-    reporter.exporting_onnx()
+    # ---- hard release gates; no manifest is written until every gate passes ----
     try:
-        from playground.common.export_onnx import export_onnx  # type: ignore
-
-        onnx_dir = os.path.join(output_dir, "onnx")
-        os.makedirs(onnx_dir, exist_ok=True)
-        export_onnx(output_dir=onnx_dir)
-        print("[adaptive_train] ONNX exported", flush=True)
-    except Exception as e:
-        print(f"[adaptive_train] ONNX export failed (checkpoints preserved): {e}", flush=True)
-
-    reporter.checkpoint_saved(path=os.path.join(output_dir, "checkpoints"))
-
-    # ---- Sim2Sim short evaluation ----
-    if sim2sim_enabled:
-        reporter.sim2sim_started()
+        reporter.exporting_onnx()
+        selected_model = _select_latest_onnx_export(output_dir)
+        best, _final = artifact_manifest.publish_onnx_aliases(
+            selected_model, Path(output_dir) / "onnx"
+        )
+        if not captured_policy:
+            raise RuntimeError("training did not expose JAX policy parameters for ONNX parity")
+        jax_policy = _jax_inference_policy(
+            captured_policy["make_policy"], captured_policy["params"]
+        )
         try:
-            from trainer.sim2sim_eval import run_eval
+            observation_reference = captured_policy["params"][0].mean
+        except (AttributeError, IndexError, KeyError, TypeError) as error:
+            raise RuntimeError(
+                "training policy did not expose a frozen observation reference"
+            ) from error
+        observation_adapter = StructuredObservationAdapter(observation_reference)
+        observation_size = int(getattr(runner, "obs_size"))
+        observations = generate_normalized_observations(
+            seed=int(os.environ.get("SEED", "0")),
+            sample_count=int(os.environ.get("ONNX_PARITY_SAMPLE_COUNT", "256")),
+            observation_size=observation_size,
+        )
+        parity_report = verify_onnx_parity(
+            jax_policy,
+            best,
+            observations,
+            Path(output_dir) / "metrics" / "onnx_parity.json",
+            jax_observation_adapter=observation_adapter,
+        )
+        parity_evidence = {
+            "passed": parity_report["passed"],
+            "max_abs_error": parity_report["max_abs_error"],
+            "sample_count": parity_report["sample_count"],
+        }
 
-            onnx_dir = os.path.join(output_dir, "onnx")
-            onnx_files = (
-                [os.path.join(onnx_dir, f) for f in os.listdir(onnx_dir) if f.endswith(".onnx")]
-                if os.path.isdir(onnx_dir) else []
-            )
-            best = max(onnx_files, key=os.path.getmtime) if onnx_files else ""
-            metrics = run_eval(
-                onnx_path=best, output_dir=output_dir, task=task,
-                duration_seconds=sim2sim_duration,
-                backend="gpu" if profile is not None else "cpu",
-            )
-            reporter.sim2sim_completed(metrics=metrics)
-        except Exception as e:
-            print(f"[adaptive_train] Sim2Sim eval failed (non-fatal): {e}", flush=True)
-            reporter.sim2sim_completed(metrics={"error": str(e)})
+        checkpoint_evidence = _run_checkpoint_acceptance(output_dir)
+        reporter.checkpoint_saved(path=checkpoint_evidence["checkpoint_path"])
 
-    # ---- manifest ----
-    try:
+        if not sim2sim_enabled:
+            raise RuntimeError("Sim2Sim acceptance cannot be disabled for a success manifest")
+        reporter.sim2sim_started()
+        from trainer.sim2sim_eval import run_eval
+
+        metrics = run_eval(
+            onnx_path=str(best),
+            output_dir=output_dir,
+            task=task,
+            duration_seconds=sim2sim_duration,
+            backend="gpu",
+        )
+        sim2sim_evidence = build_acceptance_evidence(
+            metrics, duration_seconds=sim2sim_duration, episodes=1
+        )
+        reporter.sim2sim_completed(metrics=metrics)
+
         manifest = artifact_manifest.build_manifest(
-            output_dir=output_dir, task_id=task_id,
-            commit=os.environ.get("OPEN_DUCK_COMMIT", ""),
+            output_dir=output_dir,
+            verification={
+                "onnx_parity": parity_evidence,
+                "checkpoint_restore": checkpoint_evidence,
+                "sim2sim": sim2sim_evidence,
+            },
         )
         print(f"[adaptive_train] manifest written ({len(json.dumps(manifest))} bytes)", flush=True)
     except Exception as e:
-        print(f"[adaptive_train] manifest build failed: {e}", flush=True)
+        return _record_failure(reporter, output_dir, e, "acceptance")
 
     reporter.completed(metrics={"num_envs": selected_num_envs})
     print("[adaptive_train] DONE", flush=True)

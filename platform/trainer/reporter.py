@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json
+import math
+import numbers
 import os
 import time
 from datetime import datetime, timezone
@@ -29,8 +31,16 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat()
 
 
-def _redact(token: str) -> str:
-    return "***" if token else ""
+def _require_finite(value: Any, path: str = "metrics") -> None:
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{path} must contain only finite metrics")
+    elif isinstance(value, dict):
+        for key, nested in value.items():
+            _require_finite(nested, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, nested in enumerate(value):
+            _require_finite(nested, f"{path}[{index}]")
 
 
 class StatusReporter:
@@ -68,7 +78,7 @@ class StatusReporter:
                     self.url,
                     data=json.dumps(payload, ensure_ascii=False),
                     headers={
-                        "Authorization": f"Bearer {_redact(self.token)}",
+                        "Authorization": f"Bearer {self.token}",
                         "Content-Type": "application/json",
                     },
                     timeout=10.0,
@@ -99,6 +109,7 @@ class StatusReporter:
         metrics: Optional[Dict[str, Any]] = None,
         gpu: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        _require_finite(metrics or {})
         total = self.num_timesteps
         percent = (step / total * 100.0) if total else 0.0
         return {
@@ -119,7 +130,7 @@ class StatusReporter:
         if now - self._last_sent < self.interval:
             return
         self._last_sent = now
-        self._post(self._progress("running", step=step, metrics=metrics, gpu=gpu))
+        self._post(self._progress("RUNNING", step=step, metrics=metrics, gpu=gpu))
 
     # ---- lifecycle events ----
     def _event(self, status: str, **extra: Any) -> None:
@@ -129,35 +140,35 @@ class StatusReporter:
         self._post(p)
 
     def starting(self, **kw: Any) -> None:
-        self._event("starting", **kw)
+        self._event("COMPILING", **kw)
 
     def environment_ready(self, **kw: Any) -> None:
-        self._event("environment_ready", **kw)
+        self._event("COMPILING", **kw)
 
     def compiling(self, **kw: Any) -> None:
-        self._event("compiling", **kw)
+        self._event("COMPILING", **kw)
 
     def running(self, step: int = 0, metrics: Optional[Dict[str, Any]] = None,
                 gpu: Optional[Dict[str, Any]] = None) -> None:
-        self._event("running", step=step, metrics=metrics, gpu=gpu)
+        self._event("RUNNING", step=step, metrics=metrics, gpu=gpu)
 
     def checkpoint_saved(self, path: str = "", **kw: Any) -> None:
-        self._event("checkpoint_saved", path=path, **kw)
+        self._event("SAVING", path=path, **kw)
 
     def sim2sim_started(self, **kw: Any) -> None:
-        self._event("sim2sim_started", **kw)
+        self._event("SAVING", **kw)
 
     def sim2sim_completed(self, metrics: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
-        self._event("sim2sim_completed", metrics=metrics, **kw)
+        self._event("SAVING", metrics=metrics, **kw)
 
     def exporting_onnx(self, **kw: Any) -> None:
-        self._event("exporting_onnx", **kw)
+        self._event("SAVING", **kw)
 
     def completed(self, metrics: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
-        self._event("completed", metrics=metrics, **kw)
+        self._event("COMPLETED", metrics=metrics, **kw)
 
     def failed(self, error: str = "", **kw: Any) -> None:
-        self._event("failed", error=str(error), **kw)
+        self._event("FAILED", error=str(error), **kw)
 
     def cancelled(self, **kw: Any) -> None:
-        self._event("cancelled", **kw)
+        self._event("CANCELLED", **kw)

@@ -23,7 +23,7 @@ export REPORT_URL="${REPORT_URL:-}"
 export REPORT_TOKEN="${REPORT_TOKEN:-}"
 export REPORT_INTERVAL_SECONDS="${REPORT_INTERVAL_SECONDS:-10}"
 export SIM2SIM_ENABLED="${SIM2SIM_ENABLED:-1}"
-export SIM2SIM_DURATION_SECONDS="${SIM2SIM_DURATION_SECONDS:-20}"
+export SIM2SIM_DURATION_SECONDS="${SIM2SIM_DURATION_SECONDS:-30}"
 export CPU_SMOKE_ONLY="${CPU_SMOKE_ONLY:-0}"
 export JAX_COMPILATION_CACHE_DIR="${JAX_COMPILATION_CACHE_DIR:-${OUTPUT_DIR}/jax_cache}"
 
@@ -50,6 +50,25 @@ echo "==================================================================="
 if [ "${CPU_SMOKE_ONLY}" = "1" ]; then
   echo "[entrypoint] CPU_SMOKE_ONLY=1 -> running CPU acceptance smoke test"
   exec python3.11 -m trainer.smoke_test
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
+  echo "[entrypoint] GPU preflight failed: NVIDIA runtime/device is not visible" >&2
+  exit 1
+fi
+
+if ! python3.11 - <<'PY'
+import jax
+import sys
+
+devices = jax.devices()
+gpu_devices = [device for device in devices if getattr(device, "platform", "") in {"gpu", "cuda"}]
+print(f"[entrypoint] JAX devices: {devices}", flush=True)
+sys.exit(0 if gpu_devices else 1)
+PY
+then
+  echo "[entrypoint] GPU preflight failed: JAX has no CUDA device" >&2
+  exit 1
 fi
 
 echo "[entrypoint] launching adaptive training"

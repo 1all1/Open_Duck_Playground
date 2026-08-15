@@ -68,9 +68,6 @@ requests==2.32.3
 jsonschema==4.23.0
 pyyaml==6.0.2
 
-# --- COS SDK (status upload / artifact offload; no secrets baked in) ---
-cos-python-sdk-v5==1.9.33
-
 # --- Misc pinned ---
 etils==1.12.1
 jaxtyping==0.2.38

@@ -14,12 +14,58 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
-import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import numpy as np
+
+from trainer.runtime_compat import prepare_mjx_runtime
+
+
+ACCEPTANCE_DURATION_SECONDS = 30.0
+
+
+class Sim2SimAcceptanceError(RuntimeError):
+    """Sim2Sim did not satisfy the fixed release acceptance gate."""
+
+
+def _require_finite_metrics(value: Any, path: str = "metrics") -> None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            _require_finite_metrics(nested, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, nested in enumerate(value):
+            _require_finite_metrics(nested, f"{path}[{index}]")
+    elif isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
+        if not math.isfinite(float(value)):
+            raise Sim2SimAcceptanceError(f"{path} must contain only finite values")
+
+
+def build_acceptance_evidence(
+    metrics: Dict[str, Any], *, duration_seconds: float, episodes: int
+) -> Dict[str, Any]:
+    if not math.isclose(
+        float(duration_seconds), ACCEPTANCE_DURATION_SECONDS, rel_tol=0.0, abs_tol=1e-9
+    ):
+        raise Sim2SimAcceptanceError(
+            f"acceptance duration must be exactly {ACCEPTANCE_DURATION_SECONDS:g} seconds"
+        )
+    if episodes < 1:
+        raise Sim2SimAcceptanceError("acceptance requires at least one episode")
+    _require_finite_metrics(metrics)
+    if metrics.get("nan_inf_detected") is not False:
+        raise Sim2SimAcceptanceError("Sim2Sim detected NaN/Inf")
+    survival = float(metrics.get("survival_time", 0.0))
+    if survival < ACCEPTANCE_DURATION_SECONDS:
+        raise Sim2SimAcceptanceError("Sim2Sim survival was shorter than 30 seconds")
+    tracking_error = max(
+        abs(float(metrics.get("vx_error", 0.0))),
+        abs(float(metrics.get("vy_error", 0.0))),
+        abs(float(metrics.get("wz_error", 0.0))),
+    )
+    return {"passed": True, "episodes": int(episodes), "tracking_error": tracking_error}
 
 
 def _now_iso() -> str:
@@ -39,14 +85,16 @@ def run_eval(
     onnx_path: str,
     output_dir: str,
     task: str = "flat_terrain_backlash",
-    duration_seconds: float = 20.0,
+    duration_seconds: float = ACCEPTANCE_DURATION_SECONDS,
     backend: str = "cpu",
     env_name: str = "joystick",
 ) -> Dict[str, Any]:
     """Run a short headless evaluation. Returns the metrics dict and writes
     sim2sim/{evaluation.mp4, metrics.json, evaluation.log}."""
-    os.environ.setdefault("JAX_PLATFORMS", backend)
+    os.environ.setdefault("JAX_PLATFORMS", "cuda" if backend == "gpu" else "cpu")
     os.environ.setdefault("MUJOCO_GL", "osmesa")
+
+    prepare_mjx_runtime()
 
     from playground.open_duck_mini_v2 import joystick, standing  # noqa: E402
 
@@ -59,24 +107,21 @@ def run_eval(
     log("[sim2sim] env built (MJCF loaded)")
 
     # Determine obs/action shapes.
-    sample_obs = env.reset(np.array([0])) if False else None  # placeholder
     obs_size = int(env.observation_size["state"][0])
     act_size = int(env.action_size)
     log(f"[sim2sim] obs_size={obs_size} act_size={act_size}")
 
-    policy = None
-    if onnx_path and os.path.exists(onnx_path):
-        try:
-            sess, in_name, out_name = _load_onnx(onnx_path)
-            policy = (sess, in_name, out_name)
-            log(f"[sim2sim] ONNX policy loaded: {os.path.basename(onnx_path)}")
-        except Exception as e:  # pragma: no cover
-            log(f"[sim2sim] ONNX load failed ({e}); falling back to random policy")
+    if not onnx_path or not os.path.isfile(onnx_path):
+        raise FileNotFoundError(f"Sim2Sim ONNX policy is missing: {onnx_path}")
+    sess, in_name, out_name = _load_onnx(onnx_path)
+    policy = (sess, in_name, out_name)
+    log(f"[sim2sim] ONNX policy loaded: {os.path.basename(onnx_path)}")
 
     import jax  # noqa: E402
     rng = jax.random.PRNGKey(0)
     # brax/mjx env API: env.reset(rng) -> (state, ...); env.step(state, action).
     state = env.reset(rng)
+    step_fn = jax.jit(env.step)
 
     steps = max(1, int(duration_seconds / 0.02))  # ctrl_dt = 0.02
     rewards = []
@@ -91,14 +136,11 @@ def run_eval(
     for t in range(steps):
         obs = np.asarray(state.obs["state"] if isinstance(state.obs, dict) else state.obs,
                          dtype=np.float32)
-        if policy is not None:
-            sess, in_name, out_name = policy
-            action = sess.run([out_name], {in_name: obs[None, ...]})[0][0].astype(np.float32)
-        else:
-            action = np.random.uniform(-0.1, 0.1, size=act_size).astype(np.float32)
+        sess, in_name, out_name = policy
+        action = sess.run([out_name], {in_name: obs[None, ...]})[0][0].astype(np.float32)
         if not np.all(np.isfinite(obs)) or not np.all(np.isfinite(action)):
             nan_inf = True
-        state = env.step(state, action)
+        state = step_fn(state, action)
         rewards.append(float(np.asarray(state.reward).mean()) if hasattr(state, "reward") else 0.0)
         if mediapy is not None and t % 3 == 0:
             try:
@@ -127,6 +169,9 @@ def run_eval(
         "mean_reward": round(mean_reward, 4),
         "nan_inf_detected": bool(nan_inf),
     }
+    _require_finite_metrics(metrics)
+    if nan_inf:
+        raise Sim2SimAcceptanceError("Sim2Sim detected NaN/Inf")
 
     sim2sim_dir = os.path.join(output_dir, "sim2sim")
     os.makedirs(sim2sim_dir, exist_ok=True)
@@ -154,7 +199,7 @@ def main() -> None:
     ap.add_argument("--onnx", type=str, default="", help="Policy ONNX path")
     ap.add_argument("--output_dir", type=str, default="/opt/training_output")
     ap.add_argument("--task", type=str, default="flat_terrain_backlash")
-    ap.add_argument("--duration", type=float, default=20.0)
+    ap.add_argument("--duration", type=float, default=ACCEPTANCE_DURATION_SECONDS)
     ap.add_argument("--backend", type=str, default="cpu", choices=["cpu", "gpu"])
     ap.add_argument("--env", type=str, default="joystick", choices=["joystick", "standing"])
     args = ap.parse_args()

@@ -96,16 +96,21 @@ def run() -> int:
         ok6, detail6 = False, f"import error: {e}"
     check(6, "ONNX imports", ok6, detail6)
 
-    # 7. ONNX Runtime + Sim2Sim modules
+    # 7. ONNX Runtime + release-gate modules
     try:
         import onnxruntime  # noqa: F401
+        import trainer.checkpoint_verify as _checkpoint  # noqa: F401
+        import trainer.onnx_parity as _parity  # noqa: F401
         import trainer.sim2sim_eval as _s  # noqa: F401
         import mediapy  # noqa: F401
         ok7 = True
-        detail7 = f"onnxruntime {getattr(onnxruntime,'__version__','?')}"
+        detail7 = (
+            f"onnxruntime {getattr(onnxruntime,'__version__','?')}; "
+            "parity + checkpoint modules import"
+        )
     except Exception as e:
         ok7, detail7 = False, f"import error: {e}"
-    check(7, "ONNX Runtime + Sim2Sim modules import", ok7, detail7)
+    check(7, "ONNX Runtime + release-gate modules import", ok7, detail7)
 
     # 8. mujoco-playground version
     try:
@@ -205,7 +210,6 @@ def run() -> int:
         detail14a = "StatusReporter.starting() safe with no REPORT_URL"
     except Exception as e:
         ok14a, detail14a = False, f"error: {e}"
-    check(14, "reporter safe w/o REPORT_URL + entrypoint --help", ok14a, detail14a)
 
     # 14b. entrypoint --help works (adaptive_train --help)
     try:
@@ -214,9 +218,12 @@ def run() -> int:
     except Exception as e:
         ok14b = False
         print(f"      (adaptive_train import for --help check: {e})", flush=True)
-    # Count final item as combined pass.
-    ok14 = ok14a and ok14b
-
+    check(
+        14,
+        "reporter safe w/o REPORT_URL + entrypoint --help",
+        ok14a and ok14b,
+        detail14a,
+    )
     # Summary
     passed = sum(1 for (_, _, ok, _) in RESULTS if ok)
     total = len(RESULTS)

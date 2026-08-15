@@ -3,7 +3,7 @@
 # open-duck-train-deps — STABLE DEPENDENCY IMAGE
 # -----------------------------------------------------------------------------
 # Low-frequency content only: CUDA/cuDNN base + Python 3.11 + system libs +
-# JAX(cuda12) 0.6.2 + MuJoCo 3.11 + Brax 0.14.2 + TensorFlow + ONNX + COS SDK.
+# JAX(cuda12) 0.6.2 + MuJoCo 3.11 + Brax 0.14.2 + TensorFlow + ONNX.
 #
 # This image is rebuilt ONLY when base dependencies change. The training image
 # (Dockerfile) does `FROM open-duck-train-deps:...` so editing Open Duck training
@@ -64,7 +64,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3.11 -m pip install --no-cache-dir --no-deps \
         "flax==0.10.4" "optax==0.2.4" "chex==0.1.89" "orbax-checkpoint==0.11.5" "ml_dtypes==0.5.4"
 
-# MuJoCo / Brax / TensorFlow / ONNX / rendering / platform SDKs.
+# MuJoCo / Brax / TensorFlow / ONNX / rendering / status callback dependencies.
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3.11 -m pip install --no-cache-dir \
         "brax==0.14.2" \
@@ -74,7 +74,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         "onnxruntime==1.20.1" "onnx==1.17.0" "tf2onnx==1.16.1" \
         "matplotlib==3.10.3" "mediapy==1.2.2" "pygame==2.6.1" "Pillow==11.1.0" \
         "requests==2.32.3" "jsonschema==4.23.0" "pyyaml==6.0.2" \
-        "cos-python-sdk-v5==1.9.33" \
         "etils==1.12.1" "jaxtyping==0.2.38" "numpy==1.26.4" \
         "framesviewer==1.0.2" "tensorflow==2.18.0"
 
