@@ -85,13 +85,35 @@ def inspect_record(name):
     exit_code = 0
     if mode == "training-fail" and name.startswith("open-duck-direct-"):
         exit_code = 1
+    container_labels = dict(record["labels"])
+    if mode == "inspect-task-label" and name.startswith("open-duck-direct-"):
+        container_labels["open-duck.task"] = "wrong-task"
+    if mode == "inspect-run-label" and name.startswith("open-duck-direct-"):
+        container_labels.pop("open-duck.run_id", None)
+    mount_destination = "/wrong" if mode == "inspect-mount-destination" and name.startswith("open-duck-direct-") else "/opt/training_output"
+    mount_name = "wrong-volume" if mode == "inspect-mount-source" and name.startswith("open-duck-direct-") else record["volume"]
+    host = {"NetworkMode": "none", "ReadonlyRootfs": True, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"], "PidsLimit": 4096, "ShmSize": 17179869184, "DeviceRequests": [{"Count": -1, "Capabilities": [["gpu"]]}]}
+    if mode == "inspect-network" and name.startswith("open-duck-direct-"):
+        host["NetworkMode"] = "bridge"
+    if mode == "inspect-readonly" and name.startswith("open-duck-direct-"):
+        host["ReadonlyRootfs"] = False
+    if mode == "inspect-capdrop" and name.startswith("open-duck-direct-"):
+        host["CapDrop"] = []
+    if mode == "inspect-no-new-privileges" and name.startswith("open-duck-direct-"):
+        host["SecurityOpt"] = []
+    if mode == "inspect-pids" and name.startswith("open-duck-direct-"):
+        host["PidsLimit"] = 0
+    if mode == "inspect-shm" and name.startswith("open-duck-direct-"):
+        host["ShmSize"] = 1024
+    if mode == "inspect-gpu" and name.startswith("open-duck-direct-"):
+        host["DeviceRequests"] = []
     return [{
         "Id": "id-" + name,
         "Image": actual_image,
-        "Config": {"Image": actual_image, "Labels": record["labels"]},
+        "Config": {"Image": actual_image, "Labels": container_labels},
         "State": {"ExitCode": exit_code, "OOMKilled": oom},
-        "Mounts": [{"Type": "volume", "Name": record["volume"], "Source": "/fake/" + record["volume"], "Destination": "/opt/training_output"}],
-        "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"], "PidsLimit": 4096, "ShmSize": 17179869184, "DeviceRequests": [{"Count": -1, "Capabilities": [["gpu"]]}]},
+        "Mounts": [{"Type": "volume", "Name": mount_name, "Source": "/fake/" + record["volume"], "Destination": mount_destination}],
+        "HostConfig": host,
     }]
 
 if not args:
@@ -127,6 +149,15 @@ if command == "run":
     volume_name = volume_spec.split(":", 1)[0]
     containers[name] = {"image": image, "volume": volume_name, "labels": labels(args)}
     save()
+    if "--user" in args and value_after(args, "--user") == "0:0":
+        explicit_entrypoint = value_after(args, "--entrypoint")
+        image_position = args.index(image)
+        command_args = args[image_position + 1:]
+        if explicit_entrypoint == "/bin/sh" and "chown -R 1000:1000 /opt/training_output" in command_args:
+            (state / "chown-executed").write_text("/bin/sh\n", encoding="utf-8")
+        else:
+            # The Training image's Dockerfile entrypoint would win over CMD.
+            (state / "adaptive-entrypoint-executed").write_text("/opt/open_duck/entrypoint.sh\n", encoding="utf-8")
     if "--detach" in args:
         print("id-" + name)
     if mode == "init-fail" and "--user" in args and value_after(args, "--user") == "0:0":
@@ -366,6 +397,11 @@ def test_runner_initializes_new_volume_ownership_and_labels_auxiliary_containers
     commands = [json.loads(line) for line in (Path(env["FAKE_DOCKER_STATE"]) / "argv.jsonl").read_text().splitlines()]
     init = next(command for command in commands if "chown -R 1000:1000 /opt/training_output" in command)
     assert "--user" in init and init[init.index("--user") + 1] == "0:0"
+    init_index = commands.index(init)
+    assert next(index for index, command in enumerate(commands) if command[:2] == ["pull", env["TRAINING_IMAGE"]]) < init_index
+    assert next(index for index, command in enumerate(commands) if command[:2] == ["image", "inspect"]) < init_index
+    assert (Path(env["FAKE_DOCKER_STATE"]) / "chown-executed").is_file()
+    assert not (Path(env["FAKE_DOCKER_STATE"]) / "adaptive-entrypoint-executed").exists()
     main = next(command for command in commands if "--user" in command and "1000:1000" in command)
     assert "--label" in main and "open-duck.task=cloud-training-direct" in main
     assert any(any("open-duck-short-validation-" in value for value in command) for command in commands if "--name" in command)
@@ -392,7 +428,25 @@ def test_runner_uses_fresh_evidence_directory_on_success_then_failure(tmp_path: 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="fake Docker behavior tests require Linux bash path semantics")
-@pytest.mark.parametrize("mode", ["inspect-fail", "inspect-mismatch", "inspect-oom"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "inspect-fail",
+        "inspect-mismatch",
+        "inspect-oom",
+        "inspect-mount-destination",
+        "inspect-mount-source",
+        "inspect-task-label",
+        "inspect-run-label",
+        "inspect-network",
+        "inspect-readonly",
+        "inspect-capdrop",
+        "inspect-no-new-privileges",
+        "inspect-pids",
+        "inspect-shm",
+        "inspect-gpu",
+    ],
+)
 def test_runner_rejects_inspect_failure_or_mismatch(tmp_path: Path, mode: str):
     result, evidence, _ = _run_fake(tmp_path, mode=mode)
     assert result.returncode != 0

@@ -103,21 +103,6 @@ else
   VOLUME_CREATED=1
 fi
 
-if (( VOLUME_CREATED == 1 )); then
-  # A new Docker volume is normally root:root. Initialize only this exact,
-  # freshly-created, double-labelled volume, then run Training as duck 1000:1000.
-  set +e
-  docker run --rm --name "$INIT_NAME" --user 0:0 --network none --read-only \
-    --cap-drop ALL --cap-add CHOWN --cap-add FOWNER \
-    --security-opt no-new-privileges --label "$TASK_LABEL" --label "$RUN_LABEL" \
-    --volume "${OUTPUT_VOLUME}:/opt/training_output" "$TRAINING_IMAGE" \
-    /bin/sh -lc 'chown -R 1000:1000 /opt/training_output' \
-    >"$EVIDENCE_DIR/volume-init.log" 2>&1
-  init_rc=$?
-  set -e
-  (( init_rc == 0 )) || fail_run volume-init "volume ownership initialization failed"
-fi
-
 run_and_record image_pull docker pull "$TRAINING_IMAGE" >"$EVIDENCE_DIR/image-pull.log" 2>&1 || \
   fail_run image-pull "immutable Training image pull failed"
 repo_digests=$(docker image inspect "$TRAINING_IMAGE" --format '{{json .RepoDigests}}') || \
@@ -125,6 +110,21 @@ repo_digests=$(docker image inspect "$TRAINING_IMAGE" --format '{{json .RepoDige
 printf '%s\n' "$repo_digests" >"$EVIDENCE_DIR/training-repo-digests.json"
 grep -F -- "$TRAINING_IMAGE" "$EVIDENCE_DIR/training-repo-digests.json" >/dev/null || \
   fail_run image-inspect "Training image RepoDigests did not contain requested digest"
+
+if (( VOLUME_CREATED == 1 )); then
+  # A new Docker volume is normally root:root. Initialize only this exact,
+  # freshly-created, double-labelled volume, then run Training as duck 1000:1000.
+  set +e
+  docker run --rm --name "$INIT_NAME" --user 0:0 --network none --read-only \
+    --cap-drop ALL --cap-add CHOWN --cap-add FOWNER \
+    --security-opt no-new-privileges --label "$TASK_LABEL" --label "$RUN_LABEL" \
+    --volume "${OUTPUT_VOLUME}:/opt/training_output" --entrypoint /bin/sh "$TRAINING_IMAGE" \
+    /bin/sh -lc 'chown -R 1000:1000 /opt/training_output' \
+    >"$EVIDENCE_DIR/volume-init.log" 2>&1
+  init_rc=$?
+  set -e
+  (( init_rc == 0 )) || fail_run volume-init "volume ownership initialization failed"
+fi
 
 validate_main_inspect() {
   local inspect_path=$1
