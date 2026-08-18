@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceCommit,
     [Parameter(Mandatory)][string]$Image,
     [Parameter(Mandatory)][string]$EvidenceDir,
-    [Parameter(Mandatory)][string]$Username
+    [Parameter(Mandatory)][string]$Username,
+    [Parameter(ValueFromPipeline = $true)][string]$PasswordInput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,9 +25,35 @@ if (-not (Test-Path -LiteralPath $EvidenceDir)) {
     New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
 }
 
+$runId = [guid]::NewGuid().ToString('N')
+$target = Join-Path $EvidenceDir 'tcr-training-release.json'
+$previous = Join-Path $EvidenceDir "tcr-training-release.previous-$runId.json"
+if (Test-Path -LiteralPath $target) {
+    Move-Item -LiteralPath $target -Destination $previous -Force
+}
+
+$sourceRoot = Split-Path -Parent $PSScriptRoot
+$currentCommit = ((& git -C $sourceRoot rev-parse HEAD 2>$null) | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $currentCommit -notmatch '^[0-9a-f]{40}$') {
+    throw "unable to resolve source Git HEAD"
+}
+$dirty = ((& git -C $sourceRoot status --porcelain=v1 2>$null) | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $dirty) {
+    throw "source worktree must be clean before publishing"
+}
+if ($currentCommit -cne $SourceCommit) {
+    throw "SourceCommit does not match source worktree HEAD"
+}
+
 # output reference: $Registry/$Namespace/$Repository:$SourceCommit
 $immutableRef = "${Registry}/${Namespace}/${Repository}:$SourceCommit"
-$password = [Console]::In.ReadToEnd().TrimEnd("`r", "`n")
+$password = $PasswordInput.TrimEnd("`r", "`n")
+if ([string]::IsNullOrEmpty($password)) {
+    $password = (@($input) -join "`n").TrimEnd("`r", "`n")
+}
+if ([string]::IsNullOrEmpty($password)) {
+    $password = [Console]::In.ReadToEnd().TrimEnd("`r", "`n")
+}
 if ([string]::IsNullOrEmpty($password)) {
     throw "TCR password must be supplied on standard input"
 }
@@ -40,15 +67,22 @@ Invoke-Docker @('tag', $Image, $immutableRef)
 Invoke-Docker @('push', $immutableRef)
 
 # docker buildx imagetools inspect verifies the registry manifest before acceptance.
-$inspectText = & $docker buildx imagetools inspect $immutableRef
+$inspectText = & $docker buildx imagetools inspect $immutableRef --format '{{json .Manifest.Digest}}'
 if ($LASTEXITCODE -ne 0) {
     throw "docker buildx imagetools inspect failed for $immutableRef"
 }
-$digestMatch = [regex]::Match(($inspectText -join "`n"), 'sha256:[0-9a-f]{64}')
-if (-not $digestMatch.Success) {
-    throw "registry manifest did not contain a sha256 digest"
+$registryDigest = $null
+try {
+    $machineDigest = (($inspectText -join "`n") | ConvertFrom-Json)
+    if ($machineDigest -is [string]) {
+        $registryDigest = $machineDigest
+    }
+} catch {
+    throw "registry manifest digest was not valid JSON"
 }
-$registryDigest = $digestMatch.Value
+if ($registryDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+    throw "registry manifest did not contain one valid sha256 digest"
+}
 $digestRef = "$Registry/$Namespace/$Repository@$registryDigest"
 $digestReferencePattern = '^[a-z0-9.:-]+/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
 if ($digestRef -notmatch $digestReferencePattern) {
@@ -74,7 +108,6 @@ $record = [ordered]@{
     local_image_id = [string]$localImage.Id
     verified_at_utc = [DateTime]::UtcNow.ToString('o')
 }
-$target = Join-Path $EvidenceDir 'tcr-training-release.json'
 $temporary = "$target.$([guid]::NewGuid().ToString('N')).tmp"
 try {
     $record | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM

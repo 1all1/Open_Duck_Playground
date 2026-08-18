@@ -1,4 +1,8 @@
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "push-tcr.ps1"
@@ -24,8 +28,146 @@ def test_publish_script_requires_immutable_source_arguments_and_digest_reference
         "SourceCommit",
         "Image",
         "EvidenceDir",
+        "Username",
     ):
         assert re.search(rf"\[Parameter\(Mandatory\)\].*\[string\]\${name}", text)
     assert "ValidatePattern('^[0-9a-f]{40}$')" in text
     assert "$Registry/$Namespace/$Repository:$SourceCommit" in text
     assert re.search(r"\^\[a-z0-9\.:-\]\+/\[a-z0-9\._/-\]\+@sha256", text)
+
+
+def _isolated_source(tmp_path: Path) -> tuple[Path, str, Path]:
+    source = tmp_path / "source"
+    (source / "scripts").mkdir(parents=True)
+    shutil.copy2(SCRIPT, source / "scripts" / "push-tcr.ps1")
+    run = subprocess.run(["git", "init", "-q"], cwd=source, check=True, capture_output=True)
+    assert run.returncode == 0
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=source, check=True)
+    subprocess.run(["git", "add", "."], cwd=source, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=source, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    docker_dir = tmp_path / "bin"
+    docker_dir.mkdir()
+    (docker_dir / "docker.cmd").write_text(
+        """@echo off
+setlocal EnableDelayedExpansion
+if "%1"=="login" (
+  set /p PASSWORD=
+  >>"%FAKE_DOCKER_LOG%" echo login-password=!PASSWORD!
+  exit /b 0
+)
+if "%1"=="tag" (
+  >>"%FAKE_DOCKER_LOG%" echo tag %2 %3
+  exit /b 0
+)
+if "%1"=="push" (
+  if "%FAKE_DOCKER_FAIL%"=="push" exit /b 9
+  exit /b 0
+)
+if "%1"=="buildx" (
+  if "%FAKE_DOCKER_FAIL%"=="inspect" exit /b 9
+  echo "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  exit /b 0
+)
+if "%1"=="pull" (
+  if "%FAKE_DOCKER_FAIL%"=="pull" exit /b 9
+  exit /b 0
+)
+if "%1"=="image" (
+  if "%FAKE_DOCKER_FAIL%"=="image" exit /b 9
+  echo {"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","RepoDigests":["registry.example.com/ns/repo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}
+  exit /b 0
+)
+exit /b 0
+""",
+        encoding="utf-8",
+    )
+    return source, commit, docker_dir
+
+
+def _run_publish(
+    source: Path,
+    commit: str,
+    docker_dir: Path,
+    evidence: Path,
+    token: str,
+    log: Path,
+    fail: str = "",
+    source_commit_arg: str | None = None,
+):
+    env = os.environ.copy()
+    env["PATH"] = str(docker_dir) + os.pathsep + env["PATH"]
+    env["FAKE_DOCKER_LOG"] = str(log)
+    env["FAKE_DOCKER_FAIL"] = fail
+    args = [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        str(source / "scripts" / "push-tcr.ps1"),
+        "-Registry",
+        "registry.example.com",
+        "-Namespace",
+        "ns",
+        "-Repository",
+        "repo",
+        "-SourceCommit",
+        source_commit_arg or commit,
+        "-Image",
+        "local:image",
+        "-EvidenceDir",
+        str(evidence),
+        "-Username",
+        "temporary-user",
+    ]
+    return subprocess.run(
+        args, cwd=source, input=token, text=True, capture_output=True, env=env, check=False
+    )
+
+
+def test_publish_pipeline_reads_password_and_executes_commit_tag(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = tmp_path / "evidence"
+    log = tmp_path / "docker.log"
+    result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", log)
+    assert result.returncode == 0, result.stderr
+    assert "login-password=one-time-secret" in log.read_text(encoding="utf-8")
+    assert f"tag local:image registry.example.com/ns/repo:{commit}" in log.read_text(encoding="utf-8")
+    record = json.loads((evidence / "tcr-training-release.json").read_text(encoding="utf-8"))
+    assert record["source_commit"] == commit
+    assert record["digest_reference"].endswith("@sha256:" + "0123456789abcdef" * 4)
+    assert record["local_image_id"].startswith("sha256:")
+
+
+def test_failed_rerun_removes_success_name_and_preserves_previous_as_non_success(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = tmp_path / "evidence"
+    log = tmp_path / "docker.log"
+    assert _run_publish(source, commit, docker_dir, evidence, "secret\n", log).returncode == 0
+    failed = _run_publish(source, commit, docker_dir, evidence, "secret\n", log, fail="inspect")
+    assert failed.returncode != 0
+    assert not (evidence / "tcr-training-release.json").exists()
+    previous = list(evidence.glob("tcr-training-release.previous-*.json"))
+    assert len(previous) == 1
+    assert json.loads(previous[0].read_text(encoding="utf-8"))["source_commit"] == commit
+
+
+def test_dirty_or_unrelated_source_commit_is_rejected(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    (source / "dirty.txt").write_text("dirty", encoding="utf-8")
+    result = _run_publish(source, commit, docker_dir, tmp_path / "evidence", "secret\n", tmp_path / "docker.log")
+    assert result.returncode != 0
+    assert "clean" in (result.stderr + result.stdout).lower()
+
+    (source / "dirty.txt").unlink()
+    unrelated = _run_publish(
+        source,
+        commit,
+        docker_dir,
+        tmp_path / "other-evidence",
+        "secret\n",
+        tmp_path / "docker.log",
+        source_commit_arg="0" * 40,
+    )
+    assert unrelated.returncode != 0
+    assert "does not match" in (unrelated.stderr + unrelated.stdout)
