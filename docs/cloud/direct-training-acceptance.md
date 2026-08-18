@@ -18,20 +18,34 @@ Run from this repository. The token is supplied through standard input and is
 never put in the command line, shell history, image, or evidence directory.
 
 ```powershell
+$EvidenceRoot = $env:OPEN_DUCK_EVIDENCE_ROOT
+if ([string]::IsNullOrWhiteSpace($EvidenceRoot)) {
+  throw 'Set OPEN_DUCK_EVIDENCE_ROOT to a directory outside this Git worktree.'
+}
+$RepoRoot = (git rev-parse --show-toplevel).Trim()
+$EvidenceRootFull = [IO.Path]::GetFullPath($EvidenceRoot)
+$RepoRootFull = [IO.Path]::GetFullPath($RepoRoot)
+if ($EvidenceRootFull.StartsWith($RepoRootFull + [IO.Path]::DirectorySeparatorChar,
+      [StringComparison]::OrdinalIgnoreCase)) {
+  throw 'OPEN_DUCK_EVIDENCE_ROOT must be outside the source Git worktree.'
+}
+$EvidenceDir = Join-Path $EvidenceRootFull 'training'
 $token | .\scripts\push-tcr.ps1 `
   -Registry '<registry-host>' `
   -Namespace '<namespace>' `
   -Repository 'open-duck-train-golden' `
   -SourceCommit '<40-lowercase-git-sha>' `
   -Image 'open-duck-train-golden:local' `
-  -EvidenceDir '.\artifacts\tcr-training' `
+  -EvidenceDir $EvidenceDir `
   -Username '<short-lived-user>'
 ```
 
 The script tags and pushes only the commit tag, resolves the registry manifest
 with `docker buildx imagetools inspect`, pulls the digest reference, and checks
 `RepoDigests` with `docker image inspect`. Success is recorded atomically in
-`artifacts/tcr-training/tcr-training-release.json`. Do not replace the digest
+`$EvidenceRootFull/training/tcr-training-release.json`. Reusing this external
+evidence directory for a later publish keeps generated evidence out of Git and
+does not invalidate the source clean-worktree gate. Do not replace the digest
 with a mutable tag in a deployment command.
 
 ## GPU run gate

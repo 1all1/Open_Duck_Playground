@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "push-tcr.ps1"
+RUNBOOK = Path(__file__).parents[2] / "docs" / "cloud" / "direct-training-acceptance.md"
 
 
 def test_publish_script_forbids_latest_and_requires_digest_verification():
@@ -17,6 +18,12 @@ def test_publish_script_forbids_latest_and_requires_digest_verification():
     assert "docker pull" in text
     assert "RepoDigests" in text
     assert "tcr-training-release.json" in text
+
+
+def test_runbook_uses_external_evidence_root():
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "OPEN_DUCK_EVIDENCE_ROOT" in text
+    assert "-EvidenceDir '.\\artifacts\\tcr-training'" not in text
 
 
 def test_publish_script_requires_immutable_source_arguments_and_digest_reference():
@@ -55,6 +62,7 @@ setlocal EnableDelayedExpansion
 if "%1"=="login" (
   set /p PASSWORD=
   >>"%FAKE_DOCKER_LOG%" echo login-password=!PASSWORD!
+  >>"%FAKE_DOCKER_LOG%" echo login-username=%4
   exit /b 0
 )
 if "%1"=="tag" (
@@ -132,6 +140,7 @@ def test_publish_pipeline_reads_password_and_executes_commit_tag(tmp_path: Path)
     result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", log)
     assert result.returncode == 0, result.stderr
     assert "login-password=one-time-secret" in log.read_text(encoding="utf-8")
+    assert "login-username=temporary-user" in log.read_text(encoding="utf-8")
     assert f"tag local:image registry.example.com/ns/repo:{commit}" in log.read_text(encoding="utf-8")
     record = json.loads((evidence / "tcr-training-release.json").read_text(encoding="utf-8"))
     assert record["source_commit"] == commit
@@ -158,6 +167,18 @@ def test_failed_rerun_removes_success_name_and_preserves_previous_as_non_success
     previous = list(evidence.glob("tcr-training-release.previous-*.json"))
     assert len(previous) == 1
     assert json.loads(previous[0].read_text(encoding="utf-8"))["source_commit"] == commit
+
+
+def test_external_evidence_can_be_reused_without_dirtying_source(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = tmp_path / "external-evidence"
+    log = tmp_path / "docker.log"
+    assert _run_publish(source, commit, docker_dir, evidence, "secret\n", log).returncode == 0
+    assert _run_publish(source, commit, docker_dir, evidence, "secret\n", log).returncode == 0
+    failed = _run_publish(source, commit, docker_dir, evidence, "secret\n", log, fail="inspect")
+    assert failed.returncode != 0
+    status = subprocess.check_output(["git", "status", "--porcelain=v1"], cwd=source, text=True)
+    assert status == ""
 
 
 def test_dirty_or_unrelated_source_commit_is_rejected(tmp_path: Path):
