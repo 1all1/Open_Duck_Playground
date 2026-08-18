@@ -21,6 +21,66 @@ function Invoke-Docker {
     }
 }
 
+function Resolve-SafeFilesystemPath {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    try {
+        $fullPath = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+        if ([string]::IsNullOrWhiteSpace($fullPath)) {
+            throw 'the normalized path was empty'
+        }
+
+        # A path through a Windows junction or symlink cannot be compared safely
+        # by spelling alone. Reject it rather than following an ambiguous target.
+        $existingPath = $fullPath
+        while (-not (Test-Path -LiteralPath $existingPath -ErrorAction Stop)) {
+            $parent = Split-Path -Parent $existingPath
+            if ([string]::IsNullOrWhiteSpace($parent) -or $parent -ceq $existingPath) {
+                throw 'no existing filesystem ancestor was found'
+            }
+            $existingPath = $parent
+        }
+
+        $currentPath = $existingPath
+        while ($true) {
+            $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
+            if ($item.PSProvider.Name -ne 'FileSystem' -or -not $item.PSIsContainer) {
+                throw 'path was not a filesystem directory'
+            }
+            if (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'path contains a Windows reparse point'
+            }
+            $parent = Split-Path -Parent $currentPath
+            if ([string]::IsNullOrWhiteSpace($parent) -or $parent -ceq $currentPath) {
+                break
+            }
+            $currentPath = $parent
+        }
+
+        return $fullPath
+    } catch {
+        throw "$Label cannot be resolved safely: $($_.Exception.Message)"
+    }
+}
+
+function Test-PathEqualOrDescendant {
+    param(
+        [Parameter(Mandatory)][string]$Candidate,
+        [Parameter(Mandatory)][string]$Parent
+    )
+
+    if ($Candidate.Equals($Parent, [StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $Candidate.StartsWith(
+        $Parent + [IO.Path]::DirectorySeparatorChar,
+        [StringComparison]::OrdinalIgnoreCase
+    )
+}
+
 $sourceRoot = Split-Path -Parent $PSScriptRoot
 $currentCommit = ((& git -C $sourceRoot rev-parse HEAD 2>$null) | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $currentCommit -notmatch '^[0-9a-f]{40}$') {
@@ -33,14 +93,19 @@ if ($LASTEXITCODE -ne 0 -or $dirty) {
 if ($currentCommit -cne $SourceCommit) {
     throw "SourceCommit does not match source worktree HEAD"
 }
+$sourceRootFull = Resolve-SafeFilesystemPath -Path $sourceRoot -Label 'source Git worktree'
+$evidenceDirFull = Resolve-SafeFilesystemPath -Path $EvidenceDir -Label 'EvidenceDir'
+if (Test-PathEqualOrDescendant -Candidate $evidenceDirFull -Parent $sourceRootFull) {
+    throw 'EvidenceDir must be outside the source Git worktree'
+}
 
-if (-not (Test-Path -LiteralPath $EvidenceDir)) {
-    New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
+if (-not (Test-Path -LiteralPath $evidenceDirFull)) {
+    New-Item -ItemType Directory -Path $evidenceDirFull -Force | Out-Null
 }
 
 $runId = [guid]::NewGuid().ToString('N')
-$target = Join-Path $EvidenceDir 'tcr-training-release.json'
-$previous = Join-Path $EvidenceDir "tcr-training-release.previous-$runId.json"
+$target = Join-Path $evidenceDirFull 'tcr-training-release.json'
+$previous = Join-Path $evidenceDirFull "tcr-training-release.previous-$runId.json"
 if (Test-Path -LiteralPath $target) {
     Move-Item -LiteralPath $target -Destination $previous -Force
 }

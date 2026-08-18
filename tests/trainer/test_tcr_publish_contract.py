@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).parents[2] / "scripts" / "push-tcr.ps1"
 RUNBOOK = Path(__file__).parents[2] / "docs" / "cloud" / "direct-training-acceptance.md"
 
@@ -24,6 +26,13 @@ def test_runbook_uses_external_evidence_root():
     text = RUNBOOK.read_text(encoding="utf-8")
     assert "OPEN_DUCK_EVIDENCE_ROOT" in text
     assert "-EvidenceDir '.\\artifacts\\tcr-training'" not in text
+
+
+def test_runbook_rejects_equal_or_nested_repository_evidence_roots():
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "Test-PathEqualOrDescendant" in text
+    assert "Resolve-SafeFilesystemPath" in text
+    assert "ReparsePoint" in text
 
 
 def test_publish_script_requires_immutable_source_arguments_and_digest_reference():
@@ -129,7 +138,15 @@ def _run_publish(
         "temporary-user",
     ]
     return subprocess.run(
-        args, cwd=source, input=token, text=True, capture_output=True, env=env, check=False
+        args,
+        cwd=source,
+        input=token,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        env=env,
+        check=False,
     )
 
 
@@ -148,12 +165,60 @@ def test_publish_pipeline_reads_password_and_executes_commit_tag(tmp_path: Path)
     assert record["local_image_id"].startswith("sha256:")
 
 
-def test_repository_evidence_path_does_not_dirty_source_before_gate(tmp_path: Path):
+def test_publisher_rejects_evidence_directory_equal_to_source_before_mutation(tmp_path: Path):
     source, commit, docker_dir = _isolated_source(tmp_path)
-    evidence = source / "artifacts" / "tcr-training"
+    result = _run_publish(source, commit, docker_dir, source, "one-time-secret\n", tmp_path / "docker.log")
+    assert result.returncode != 0
+    assert "outside" in (result.stderr + result.stdout).lower()
+    assert subprocess.check_output(["git", "status", "--porcelain=v1"], cwd=source, text=True) == ""
+
+
+def test_publisher_rejects_evidence_directory_nested_in_source_before_mutation(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = source / "training"
+    result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", tmp_path / "docker.log")
+    assert result.returncode != 0
+    assert "outside" in (result.stderr + result.stdout).lower()
+    assert not evidence.exists()
+    assert subprocess.check_output(["git", "status", "--porcelain=v1"], cwd=source, text=True) == ""
+
+
+def test_publisher_accepts_external_evidence_directory(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = tmp_path / "external-evidence"
     result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", tmp_path / "docker.log")
     assert result.returncode == 0, result.stderr
     assert (evidence / "tcr-training-release.json").exists()
+
+
+def test_publisher_rejects_evidence_path_with_reparse_component(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    target = tmp_path / "external-target"
+    target.mkdir()
+    reparse = tmp_path / "external-link"
+    if os.name == "nt":
+        created = subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(reparse), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if created.returncode != 0:
+            pytest.skip(f"test host cannot create a directory junction: {created.stderr}")
+    else:
+        try:
+            reparse.symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"test host cannot create a directory symlink: {error}")
+
+    try:
+        evidence = reparse / "training"
+        result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", tmp_path / "docker.log")
+        assert result.returncode != 0
+        assert "reparse" in (result.stderr + result.stdout).lower()
+        assert not (target / "training").exists()
+    finally:
+        reparse.rmdir()
 
 
 def test_failed_rerun_removes_success_name_and_preserves_previous_as_non_success(tmp_path: Path):

@@ -22,11 +22,46 @@ $EvidenceRoot = $env:OPEN_DUCK_EVIDENCE_ROOT
 if ([string]::IsNullOrWhiteSpace($EvidenceRoot)) {
   throw 'Set OPEN_DUCK_EVIDENCE_ROOT to a directory outside this Git worktree.'
 }
+function Resolve-SafeFilesystemPath {
+  param([Parameter(Mandatory)][string]$Path)
+  try {
+    $fullPath = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+    $existingPath = $fullPath
+    while (-not (Test-Path -LiteralPath $existingPath -ErrorAction Stop)) {
+      $parent = Split-Path -Parent $existingPath
+      if ([string]::IsNullOrWhiteSpace($parent) -or $parent -ceq $existingPath) {
+        throw 'no existing filesystem ancestor was found'
+      }
+      $existingPath = $parent
+    }
+    $currentPath = $existingPath
+    while ($true) {
+      $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
+      if ($item.PSProvider.Name -ne 'FileSystem' -or -not $item.PSIsContainer) {
+        throw 'path was not a filesystem directory'
+      }
+      if (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'path contains a Windows reparse point'
+      }
+      $parent = Split-Path -Parent $currentPath
+      if ([string]::IsNullOrWhiteSpace($parent) -or $parent -ceq $currentPath) { break }
+      $currentPath = $parent
+    }
+    return $fullPath
+  } catch {
+    throw "OPEN_DUCK_EVIDENCE_ROOT cannot be resolved safely: $($_.Exception.Message)"
+  }
+}
+function Test-PathEqualOrDescendant {
+  param([Parameter(Mandatory)][string]$Candidate, [Parameter(Mandatory)][string]$Parent)
+  if ($Candidate.Equals($Parent, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  return $Candidate.StartsWith($Parent + [IO.Path]::DirectorySeparatorChar,
+    [StringComparison]::OrdinalIgnoreCase)
+}
 $RepoRoot = (git rev-parse --show-toplevel).Trim()
-$EvidenceRootFull = [IO.Path]::GetFullPath($EvidenceRoot)
-$RepoRootFull = [IO.Path]::GetFullPath($RepoRoot)
-if ($EvidenceRootFull.StartsWith($RepoRootFull + [IO.Path]::DirectorySeparatorChar,
-      [StringComparison]::OrdinalIgnoreCase)) {
+$EvidenceRootFull = Resolve-SafeFilesystemPath $EvidenceRoot
+$RepoRootFull = Resolve-SafeFilesystemPath $RepoRoot
+if (Test-PathEqualOrDescendant -Candidate $EvidenceRootFull -Parent $RepoRootFull) {
   throw 'OPEN_DUCK_EVIDENCE_ROOT must be outside the source Git worktree.'
 }
 $EvidenceDir = Join-Path $EvidenceRootFull 'training'
