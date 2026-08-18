@@ -139,6 +139,14 @@ def test_publish_pipeline_reads_password_and_executes_commit_tag(tmp_path: Path)
     assert record["local_image_id"].startswith("sha256:")
 
 
+def test_repository_evidence_path_does_not_dirty_source_before_gate(tmp_path: Path):
+    source, commit, docker_dir = _isolated_source(tmp_path)
+    evidence = source / "artifacts" / "tcr-training"
+    result = _run_publish(source, commit, docker_dir, evidence, "one-time-secret\n", tmp_path / "docker.log")
+    assert result.returncode == 0, result.stderr
+    assert (evidence / "tcr-training-release.json").exists()
+
+
 def test_failed_rerun_removes_success_name_and_preserves_previous_as_non_success(tmp_path: Path):
     source, commit, docker_dir = _isolated_source(tmp_path)
     evidence = tmp_path / "evidence"

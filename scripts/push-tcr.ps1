@@ -21,17 +21,6 @@ function Invoke-Docker {
     }
 }
 
-if (-not (Test-Path -LiteralPath $EvidenceDir)) {
-    New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
-}
-
-$runId = [guid]::NewGuid().ToString('N')
-$target = Join-Path $EvidenceDir 'tcr-training-release.json'
-$previous = Join-Path $EvidenceDir "tcr-training-release.previous-$runId.json"
-if (Test-Path -LiteralPath $target) {
-    Move-Item -LiteralPath $target -Destination $previous -Force
-}
-
 $sourceRoot = Split-Path -Parent $PSScriptRoot
 $currentCommit = ((& git -C $sourceRoot rev-parse HEAD 2>$null) | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $currentCommit -notmatch '^[0-9a-f]{40}$') {
@@ -43,6 +32,17 @@ if ($LASTEXITCODE -ne 0 -or $dirty) {
 }
 if ($currentCommit -cne $SourceCommit) {
     throw "SourceCommit does not match source worktree HEAD"
+}
+
+if (-not (Test-Path -LiteralPath $EvidenceDir)) {
+    New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
+}
+
+$runId = [guid]::NewGuid().ToString('N')
+$target = Join-Path $EvidenceDir 'tcr-training-release.json'
+$previous = Join-Path $EvidenceDir "tcr-training-release.previous-$runId.json"
+if (Test-Path -LiteralPath $target) {
+    Move-Item -LiteralPath $target -Destination $previous -Force
 }
 
 # output reference: $Registry/$Namespace/$Repository:$SourceCommit
