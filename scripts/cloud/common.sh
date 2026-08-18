@@ -35,19 +35,34 @@ json_argv() {
   require_command python3
   python3 - "$@" <<'PY'
 import json
+import re
 import sys
 
 arguments = sys.argv[1:]
 masked = []
 mask_next = False
+
+def sensitive_name(value: str) -> bool:
+    name = value.lstrip("-").split("=", 1)[0]
+    return bool(re.fullmatch(
+        r"(?:password|passwd|secret|token|key|api[_-]?key|credential)|"
+        r"[a-z_]*(?:password|passwd|secret|token|key|credential)[a-z_]*",
+        name,
+        re.IGNORECASE,
+    ))
+
 for argument in arguments:
     if mask_next:
         masked.append("<redacted>")
         mask_next = False
         continue
+    if "=" in argument:
+        name, _value = argument.split("=", 1)
+        if sensitive_name(name):
+            masked.append(f"{name}=<redacted>")
+            continue
     masked.append(argument)
-    lowered = argument.lower()
-    if any(word in lowered for word in ("password", "secret", "token", "credential", "api-key", "apikey")):
+    if sensitive_name(argument):
         mask_next = True
 print(json.dumps(masked, ensure_ascii=False))
 PY

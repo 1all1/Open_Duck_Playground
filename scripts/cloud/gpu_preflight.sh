@@ -75,8 +75,6 @@ if (( available_disk_kib < 80 * 1024 * 1024 )); then
   die "disk available space is below 80 GiB fail-stop threshold"
 fi
 
-probe cuda_base nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || \
-  die "CUDA base image host probe failed"
 probe cuda_container docker run --rm --gpus all --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges "$CUDA_BASE_IMAGE" nvidia-smi || die "CUDA base image probe failed"
 
