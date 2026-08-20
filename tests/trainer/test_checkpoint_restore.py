@@ -1,5 +1,7 @@
 import json
 import os
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +11,7 @@ import pytest
 from trainer.adaptive_train import (
     _call_policy_exporter_from_output_dir,
     _configure_jax_cache,
+    _make_policy_for_restored_checkpoint,
     _prepare_runtime_paths,
     _run_checkpoint_acceptance,
     _select_latest_onnx_export,
@@ -75,6 +78,53 @@ def _make_test_policy(params, deterministic: bool):
         return np.asarray(observation["state"]) @ kernel + bias, {}
 
     return policy
+
+
+def test_restored_orbax_normalizer_is_rehydrated_before_brax_policy_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch the cloud failure where Brax receives a serialized dict, not state."""
+
+    class FakeUInt64:
+        def __init__(self, *, hi, lo) -> None:
+            self.hi = hi
+            self.lo = lo
+
+    class FakeRunningStatisticsState:
+        def __init__(self, **values) -> None:
+            self.__dict__.update(values)
+
+    brax = types.ModuleType("brax")
+    training = types.ModuleType("brax.training")
+    acme = types.ModuleType("brax.training.acme")
+    running_statistics = types.ModuleType("brax.training.acme.running_statistics")
+    training_types = types.ModuleType("brax.training.types")
+    running_statistics.RunningStatisticsState = FakeRunningStatisticsState
+    training_types.UInt64 = FakeUInt64
+    monkeypatch.setitem(sys.modules, "brax", brax)
+    monkeypatch.setitem(sys.modules, "brax.training", training)
+    monkeypatch.setitem(sys.modules, "brax.training.acme", acme)
+    monkeypatch.setitem(
+        sys.modules, "brax.training.acme.running_statistics", running_statistics
+    )
+    monkeypatch.setitem(sys.modules, "brax.training.types", training_types)
+
+    payload = _real_policy_checkpoint_payload()
+    seen = {}
+
+    def runner_policy_factory(params, deterministic: bool):
+        seen["normalizer"] = params[0]
+        assert deterministic is True
+        return lambda _observation, _key: (np.zeros((1, 2), dtype=np.float32), {})
+
+    restored_factory = _make_policy_for_restored_checkpoint(runner_policy_factory)
+    policy = restored_factory(payload, deterministic=True)
+
+    assert isinstance(seen["normalizer"], FakeRunningStatisticsState)
+    assert isinstance(seen["normalizer"].count, FakeUInt64)
+    assert np.array_equal(seen["normalizer"].mean["state"], np.zeros(2, np.float32))
+    action, _ = policy({}, None)
+    assert action.shape == (1, 2)
 
 
 def test_real_orbax_checkpoint_proves_only_policy_warm_start_capability(

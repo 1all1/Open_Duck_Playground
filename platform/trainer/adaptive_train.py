@@ -193,6 +193,28 @@ def _select_latest_onnx_export(output_dir: str | Path) -> Path:
     return max(exports, key=lambda path: path.stat().st_mtime_ns)
 
 
+def _make_policy_for_restored_checkpoint(make_policy: Any) -> Any:
+    """Rehydrate Orbax's serialized normalizer before calling Brax policy code."""
+
+    def restored_policy_factory(params: Any, deterministic: bool = True) -> Any:
+        from brax.training import types as training_types
+        from brax.training.acme import running_statistics
+
+        normalizer, policy_params, value_params = params
+        normalizer_state = running_statistics.RunningStatisticsState(
+            mean=normalizer["mean"],
+            std=normalizer["std"],
+            count=training_types.UInt64(**normalizer["count"]),
+            summed_variance=normalizer["summed_variance"],
+            std_eps=normalizer["std_eps"],
+        )
+        return make_policy(
+            (normalizer_state, policy_params, value_params), deterministic=deterministic
+        )
+
+    return restored_policy_factory
+
+
 def _run_checkpoint_acceptance(
     output_dir: str | Path, *, checkpoint_path: str | Path, make_policy: Any
 ) -> Dict[str, Any]:
@@ -204,7 +226,7 @@ def _run_checkpoint_acceptance(
         raise RuntimeError("runner checkpoint must be inside OUTPUT_DIR") from error
     return verify_policy_warm_start(
         checkpoint,
-        make_policy=make_policy,
+        make_policy=_make_policy_for_restored_checkpoint(make_policy),
         report_path=root / "metrics" / "checkpoint_warm_start.json",
         checkpoint_path_for_manifest=relative_checkpoint,
     )
